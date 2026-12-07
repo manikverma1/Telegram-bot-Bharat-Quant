@@ -462,6 +462,8 @@ async def post_init(app: Application):
 
 def main():
     Thread(target=start_http_server, daemon=True).start()
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
     app = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("login", cmd_login))
