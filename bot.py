@@ -1,5 +1,7 @@
 import os
+import json
 import time
+import base64
 import asyncio
 import logging
 import requests
@@ -21,7 +23,11 @@ IST = ZoneInfo("Asia/Kolkata")
 # --- ENVIRONMENT VARIABLES ---
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 SUPABASE_URL = os.environ.get("SUPABASE_URL", "").strip()
-SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "").strip()
+SUPABASE_KEY = (
+    os.environ.get("SUPABASE_SERVICE_ROLE_KEY")
+    or os.environ.get("SUPABASE_KEY")
+    or ""
+).strip()
 UPSTOX_API_KEY = os.environ.get("UPSTOX_API_KEY", "").strip()
 UPSTOX_API_SECRET = os.environ.get("UPSTOX_API_SECRET", "").strip()
 UPSTOX_REDIRECT_URI = os.environ.get(
@@ -29,55 +35,162 @@ UPSTOX_REDIRECT_URI = os.environ.get(
 ).strip()
 PORT = int(os.environ.get("PORT", 10000))
 
-supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
+supabase: Client | None = (
+    create_client(SUPABASE_URL, SUPABASE_KEY) if (SUPABASE_URL and SUPABASE_KEY) else None
+)
 
-# --- INDICES & TOP F&O WATCHLIST ---
+# --- INDICES & VALIDATED F&O WATCHLIST ---
+# Weekly expiry weekdays: NIFTY=Tuesday (1), SENSEX=Thursday (3); BANKNIFTY=Monthly last Tuesday
 INDICES = {
-    "NIFTY": {"key": "NSE_INDEX|Nifty 50", "step": 50, "lot": 75},
-    "BANKNIFTY": {"key": "NSE_INDEX|Nifty Bank", "step": 100, "lot": 30},
-    "SENSEX": {"key": "BSE_INDEX|SENSEX", "step": 100, "lot": 20},
+    "NIFTY": {
+        "key": "NSE_INDEX|Nifty 50",
+        "exchange": "NSE",
+        "step": 50,
+        "lot": 65,
+        "weekly": True,
+        "expiry_weekday": 1,
+    },
+    "BANKNIFTY": {
+        "key": "NSE_INDEX|Nifty Bank",
+        "exchange": "NSE",
+        "step": 100,
+        "lot": 30,
+        "weekly": False,
+        "expiry_weekday": 1,
+    },
+    "SENSEX": {
+        "key": "BSE_INDEX|SENSEX",
+        "exchange": "BSE",
+        "step": 100,
+        "lot": 20,
+        "weekly": True,
+        "expiry_weekday": 3,
+    },
 }
 
 FO_STOCKS = {
-    "RELIANCE": "NSE_EQ|INE002A01018",
-    "HDFCBANK": "NSE_EQ|INE040A01034",
+    "SBIN": "NSE_EQ|INE062A01020",
+    "BHARTIARTL": "NSE_EQ|INE397D01024",
+    "LT": "NSE_EQ|INE018A01030",
     "ICICIBANK": "NSE_EQ|INE090A01021",
     "INFY": "NSE_EQ|INE009A01021",
-    "TCS": "NSE_EQ|INE467B01029",
-    "SBIN": "NSE_EQ|INE062A01020",
-    "TATAMOTORS": "NSE_EQ|INE155A01022",
     "AXISBANK": "NSE_EQ|INE238A01034",
-    "BHARTIARTL": "NSE_EQ|INE397D01024",
-    "BAJFINANCE": "NSE_EQ|INE296A01024",
+    "BAJFINANCE": "NSE_EQ|INE296A01032",
+    "TATASTEEL": "NSE_EQ|INE081A01020",
+    "KOTAKBANK": "NSE_EQ|INE237A01036",
+    "RELIANCE": "NSE_EQ|INE002A01018",
+    "HDFCBANK": "NSE_EQ|INE040A01034",
+    "TCS": "NSE_EQ|INE467B01029",
 }
 
-# --- SUPABASE HELPERS ---
-def get_config():
+DEFAULT_CALIBRATED_PARAMS = {
+    "supertrend_period": 10,
+    "supertrend_mult": 3.0,
+    "rsi_min": 40.0,
+    "rsi_max": 73.0,
+    "atr_sl_mult": 1.5,
+    "atr_t1_mult": 1.2,
+    "atr_t2_mult": 2.0,
+    "pcr_bull_min": 0.72,
+    "pcr_bear_max": 1.35,
+}
+
+
+# --- TOKEN & SUPABASE HELPERS ---
+def _is_jwt_expired(token: str) -> bool:
+    """Checks Upstox JWT expiration cleanly with 60s clock skew buffer."""
+    tok = str(token or "").strip()
+    if not tok:
+        return True
+    parts = tok.split(".")
+    if len(parts) != 3:
+        return False
+    try:
+        b64 = parts[1] + "=" * (-len(parts[1]) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(b64))
+        exp = float(payload.get("exp") or 0)
+        return exp > 0 and time.time() >= (exp - 60.0)
+    except Exception:
+        return False
+
+
+def get_config() -> dict:
+    if not supabase:
+        return {}
     res = supabase.table("bq_config").select("*").eq("id", 1).execute()
     return res.data[0] if res.data else {}
 
+
 def update_config(fields: dict):
+    if not supabase:
+        return
     supabase.table("bq_config").update(fields).eq("id", 1).execute()
 
-def get_symbol_params(symbol: str) -> dict:
-    res = supabase.table("optimized_params").select("*").eq("symbol", symbol).execute()
-    if res.data:
-        return res.data[0]
-    return {
-        "supertrend_period": 10,
-        "supertrend_mult": 3.0,
-        "rsi_min": 55,
-        "rsi_max": 72,
-        "atr_sl_mult": 1.5,
-        "atr_t1_mult": 2.0,
-        "atr_t2_mult": 3.5,
-        "pcr_bull_min": 1.15,
-        "pcr_bear_max": 0.85,
-    }
+
+def save_dual_upstox_token(token: str):
+    """Persists token to BOTH `upstox_token` and `upstox_access_token` in bq_config (id=1)."""
+    clean_tok = str(token or "").strip()
+    if not clean_tok:
+        return
+    update_config({
+        "upstox_token": clean_tok,
+        "upstox_access_token": clean_tok,
+        "updated_at": datetime.now(IST).isoformat(),
+    })
+
+
+def resolve_active_token(cfg: dict) -> str:
+    """Reads upstox_token / upstox_access_token, validates expiry, and auto-syncs both columns."""
+    tok_p = str(cfg.get("upstox_token") or "").strip()
+    tok_l = str(cfg.get("upstox_access_token") or "").strip()
+    for tok in (tok_p, tok_l):
+        if tok and not _is_jwt_expired(tok):
+            if tok_p != tok or tok_l != tok:
+                try:
+                    save_dual_upstox_token(tok)
+                except Exception:
+                    pass
+            return tok
+    return ""
+
+
+def get_optimized_params_map() -> dict:
+    if not supabase:
+        return {}
+    try:
+        res = supabase.table("optimized_params").select("*").execute()
+        return {str(r["symbol"]).upper(): r for r in (res.data or []) if r.get("symbol")}
+    except Exception as e:
+        logging.warning(f"optimized_params fetch warning: {e}")
+        return {}
+
+
+def get_symbol_params(symbol: str, params_map: dict | None = None) -> tuple[dict, bool]:
+    sym_u = str(symbol or "").upper().strip()
+    if params_map is not None and sym_u in params_map:
+        return params_map[sym_u], True
+    if supabase:
+        try:
+            res = supabase.table("optimized_params").select("*").eq("symbol", sym_u).execute()
+            if res.data:
+                return res.data[0], True
+        except Exception:
+            pass
+    return dict(DEFAULT_CALIBRATED_PARAMS), False
+
 
 def get_active_rules_count() -> int:
-    res = supabase.table("ai_rules").select("id").eq("is_active", True).execute()
-    return len(res.data) if res.data else 0
+    if not supabase:
+        return 0
+    try:
+        res_lr = supabase.table("learned_rules").select("id").eq("is_active", True).execute()
+        if res_lr.data:
+            return len(res_lr.data)
+        res_ai = supabase.table("ai_rules").select("id").eq("is_active", True).execute()
+        return len(res_ai.data) if res_ai.data else 0
+    except Exception:
+        return 0
+
 
 # --- HTTP SERVER: UPTIMEROBOT (GET + HEAD) & 1-TAP OAUTH CALLBACK ---
 class HealthAndOAuthHandler(BaseHTTPRequestHandler):
@@ -110,9 +223,9 @@ class HealthAndOAuthHandler(BaseHTTPRequestHandler):
                 data = token_resp.json()
                 access_token = data.get("access_token")
                 if access_token:
-                    update_config({"upstox_token": access_token, "updated_at": datetime.now(IST).isoformat()})
+                    save_dual_upstox_token(access_token)
                     cfg = get_config()
-                    chat_id = cfg.get("chat_id")
+                    chat_id = cfg.get("chat_id") or cfg.get("telegram_chat_id")
                     if chat_id and BOT_TOKEN:
                         requests.post(
                             f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
@@ -140,230 +253,687 @@ class HealthAndOAuthHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         return
 
+
 def start_http_server():
     server = HTTPServer(("0.0.0.0", PORT), HealthAndOAuthHandler)
     server.serve_forever()
 
-# --- UPSTOX DATA & OPTION CHAIN ENGINE ---
-def upstox_headers(token: str):
+
+# --- UPSTOX DATA & INDICATORS ENGINE ---
+def upstox_headers(token: str) -> dict:
     return {"Accept": "application/json", "Authorization": f"Bearer {token}"}
 
-def fetch_intraday_candles(instrument_key: str, token: str) -> pd.DataFrame:
-    encoded = quote(instrument_key, safe="")
-    url = f"https://api.upstox.com/v2/historical-candle/intraday/{encoded}/5minute"
-    r = requests.get(url, headers=upstox_headers(token), timeout=10)
-    candles = r.json().get("data", {}).get("candles", [])
-    if not candles:
+
+def _candles_list_to_df(raw_candles: list) -> pd.DataFrame:
+    if not raw_candles:
         return pd.DataFrame()
-    df = pd.DataFrame(candles, columns=["ts", "open", "high", "low", "close", "volume", "oi"])
-    df = df.iloc[::-1].reset_index(drop=True)
+    df = pd.DataFrame(raw_candles, columns=["ts", "open", "high", "low", "close", "volume", "oi"])
+    df["dt"] = pd.to_datetime(df["ts"])
+    if df["dt"].dt.tz is None:
+        df["dt"] = df["dt"].dt.tz_localize(IST)
+    else:
+        df["dt"] = df["dt"].dt.tz_convert(IST)
+    df = df.drop_duplicates(subset=["ts"]).sort_values("dt").set_index("dt")
+    for col in ("open", "high", "low", "close", "volume", "oi"):
+        df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0.0)
     return df
 
-def compute_indicators(df: pd.DataFrame, params: dict) -> pd.DataFrame:
-    period = int(params.get("supertrend_period", 10))
-    mult = float(params.get("supertrend_mult", 3.0))
 
-    high, low, close = df["high"], df["low"], df["close"]
-    tr = pd.concat([high - low, (high - close.shift()).abs(), (low - close.shift()).abs()], axis=1).max(axis=1)
-    df["atr"] = tr.rolling(period).mean()
+def fetch_5m_candles(instrument_key: str, token: str, days_back: int = 4) -> pd.DataFrame:
+    """Fetches multi-day 5m historical + today intraday candles via Upstox API V3/V2."""
+    encoded = quote(instrument_key, safe="")
+    now_ist = datetime.now(IST)
+    to_d = now_ist.strftime("%Y-%m-%d")
+    from_d = (now_ist - timedelta(days=days_back)).strftime("%Y-%m-%d")
+    merged = []
 
-    hl2 = (high + low) / 2
-    upper = hl2 + mult * df["atr"]
-    lower = hl2 - mult * df["atr"]
-    st_dir = [1] * len(df)
-    for i in range(1, len(df)):
-        if close.iloc[i] > upper.iloc[i - 1]:
-            st_dir[i] = 1
-        elif close.iloc[i] < lower.iloc[i - 1]:
-            st_dir[i] = -1
-        else:
-            st_dir[i] = st_dir[i - 1]
-    df["st_dir"] = st_dir
+    hist_url = f"https://api.upstox.com/v3/historical-candle/{encoded}/minutes/5/{to_d}/{from_d}"
+    try:
+        r_h = requests.get(hist_url, headers=upstox_headers(token), timeout=10)
+        if r_h.status_code == 200:
+            merged.extend(r_h.json().get("data", {}).get("candles", []) or [])
+    except Exception:
+        pass
+
+    for intra_url in (
+        f"https://api.upstox.com/v3/historical-candle/intraday/{encoded}/minutes/5",
+        f"https://api.upstox.com/v2/historical-candle/intraday/{encoded}/5minute",
+    ):
+        try:
+            r_i = requests.get(intra_url, headers=upstox_headers(token), timeout=10)
+            if r_i.status_code == 200:
+                c_i = r_i.json().get("data", {}).get("candles", []) or []
+                if c_i:
+                    merged.extend(c_i)
+                    break
+        except Exception:
+            pass
+
+    return _candles_list_to_df(merged)
+
+
+def fetch_india_vix(token: str) -> float:
+    try:
+        enc = quote("NSE_INDEX|India VIX", safe="")
+        r = requests.get(f"https://api.upstox.com/v2/market-quote/quotes?instrument_key={enc}", headers=upstox_headers(token), timeout=8)
+        if r.status_code == 200:
+            data = r.json().get("data", {})
+            for v in data.values():
+                ltp = float(v.get("last_price") or 0.0)
+                if ltp > 0:
+                    return round(ltp, 2)
+    except Exception:
+        pass
+    return 14.0
+
+
+def compute_adx_and_rsi(df: pd.DataFrame, period: int = 14) -> tuple[float, float]:
+    """Wilder smoothing ADX(14) & RSI(14)."""
+    if df is None or df.empty or len(df) < period + 2:
+        return 0.0, 50.0
+    high = df["high"].astype(float)
+    low = df["low"].astype(float)
+    close = df["close"].astype(float)
 
     delta = close.diff()
-    gain = delta.clip(lower=0).rolling(14).mean()
-    loss = (-delta.clip(upper=0)).rolling(14).mean()
-    rs = gain / loss.replace(0, np.nan)
-    df["rsi"] = 100 - (100 / (1 + rs))
-    return df
+    gain = delta.clip(lower=0.0)
+    loss = (-delta).clip(lower=0.0)
+    avg_gain = gain.ewm(alpha=1.0 / period, min_periods=period, adjust=False).mean()
+    avg_loss = loss.ewm(alpha=1.0 / period, min_periods=period, adjust=False).mean()
+    rs = avg_gain / avg_loss.replace(0.0, np.nan)
+    rsi_s = 100.0 - (100.0 / (1.0 + rs))
+    rsi_val = float(rsi_s.iloc[-1]) if not np.isnan(rsi_s.iloc[-1]) else 50.0
 
-def get_nearest_expiry_and_option(index_key: str, spot_price: float, step: int, side: str, token: str):
-    """Fetch nearest expiry & ATM Option Chain data (Strike, Premium, PCR)."""
-    encoded = quote(index_key, safe="")
-    c_url = f"https://api.upstox.com/v2/option/contract?instrument_key={encoded}"
-    c_res = requests.get(c_url, headers=upstox_headers(token), timeout=10).json()
+    up = high.diff()
+    down = -low.diff()
+    plus_dm = up.where((up > down) & (up > 0.0), 0.0)
+    minus_dm = down.where((down > up) & (down > 0.0), 0.0)
+    prev_c = close.shift(1)
+    tr = pd.concat([(high - low).abs(), (high - prev_c).abs(), (low - prev_c).abs()], axis=1).max(axis=1)
+    atr_w = tr.ewm(alpha=1.0 / period, min_periods=period, adjust=False).mean()
+    plus_di = 100.0 * (plus_dm.ewm(alpha=1.0 / period, min_periods=period, adjust=False).mean() / atr_w.replace(0.0, np.nan))
+    minus_di = 100.0 * (minus_dm.ewm(alpha=1.0 / period, min_periods=period, adjust=False).mean() / atr_w.replace(0.0, np.nan))
+    dx = 100.0 * ((plus_di - minus_di).abs() / (plus_di + minus_di).replace(0.0, np.nan))
+    adx_s = dx.ewm(alpha=1.0 / period, min_periods=period, adjust=False).mean()
+    adx_val = float(adx_s.iloc[-1]) if not np.isnan(adx_s.iloc[-1]) else 0.0
+    return round(adx_val, 2), round(rsi_val, 2)
+
+
+def compute_supertrend_sig(df: pd.DataFrame, period: int = 10, mult: float = 3.0) -> tuple[str, float, float]:
+    """Computes Supertrend direction ('BUY'/'SELL'), line value, and 14-period ATR."""
+    if df is None or df.empty or len(df) < max(5, period + 2):
+        c = float(df["close"].iloc[-1]) if (df is not None and not df.empty) else 0.0
+        return "BUY", c, c * 0.0075
+    high, low, close = df["high"].astype(float), df["low"].astype(float), df["close"].astype(float)
+    prev_c = close.shift(1).fillna(df["open"].astype(float))
+    tr = pd.concat([(high - low).abs(), (high - prev_c).abs(), (low - prev_c).abs()], axis=1).max(axis=1)
+    atr = tr.ewm(alpha=1.0 / period, min_periods=period, adjust=False).mean()
+    atr_14 = float(tr.tail(14).mean() or (float(close.iloc[-1]) * 0.0075))
+    hl2 = (high + low) / 2.0
+    upper = (hl2 + mult * atr).copy()
+    lower = (hl2 - mult * atr).copy()
+    trend = [1] * len(df)
+    for i in range(1, len(df)):
+        if close.iloc[i] > upper.iloc[i - 1]:
+            trend[i] = 1
+        elif close.iloc[i] < lower.iloc[i - 1]:
+            trend[i] = -1
+        else:
+            trend[i] = trend[i - 1]
+            if trend[i] == 1 and lower.iloc[i] < lower.iloc[i - 1]:
+                lower.iloc[i] = lower.iloc[i - 1]
+            if trend[i] == -1 and upper.iloc[i] > upper.iloc[i - 1]:
+                upper.iloc[i] = upper.iloc[i - 1]
+    sig = "BUY" if trend[-1] == 1 else "SELL"
+    st_val = float(lower.iloc[-1] if trend[-1] == 1 else upper.iloc[-1])
+    return sig, round(st_val, 2), round(atr_14, 2)
+
+
+def compute_ut_bot_sig(df: pd.DataFrame, key_value: float = 1.0, atr_period: int = 10) -> str:
+    """Computes UT Bot signal ('BUY'/'SELL') on 5m candles."""
+    if df is None or df.empty or len(df) < atr_period + 2:
+        return "BUY"
+    high, low, close = df["high"].astype(float), df["low"].astype(float), df["close"].astype(float)
+    prev_c = close.shift(1).fillna(close)
+    tr = pd.concat([(high - low).abs(), (high - prev_c).abs(), (low - prev_c).abs()], axis=1).max(axis=1)
+    n_loss = key_value * tr.rolling(atr_period, min_periods=1).mean()
+    stop = float(close.iloc[0])
+    pos = 1
+    for i in range(1, len(df)):
+        c_now = float(close.iloc[i])
+        c_prev = float(close.iloc[i - 1])
+        nl = float(n_loss.iloc[i] or 0.0)
+        if c_now > stop and c_prev > stop:
+            stop = max(stop, c_now - nl)
+        elif c_now < stop and c_prev < stop:
+            stop = min(stop, c_now + nl)
+        elif c_now > stop:
+            stop = c_now - nl
+            pos = 1
+        else:
+            stop = c_now + nl
+            pos = -1
+    return "BUY" if pos == 1 else "SELL"
+
+
+def compute_scalp_option_levels(entry: float, vix: float = 14.0) -> tuple[float, float, float, float, float]:
+    """Returns (sl, t1, t2, t3, entry_pct_sl): -18% (-20% VIX>=16) / +18% T1 / +32% T2 / +55% T3."""
+    sl_pct = 0.20 if float(vix or 14.0) >= 16.0 else 0.18
+    sl = round(entry * (1.0 - sl_pct), 1)
+    t1 = round(entry * 1.18, 1)
+    t2 = round(entry * 1.32, 1)
+    t3 = round(entry * 1.55, 1)
+    return sl, t1, t2, t3, sl_pct
+
+
+def analyze_symbol_metrics(df_5m: pd.DataFrame, params: dict, is_index: bool = False) -> dict | None:
+    """Computes tuned 15m ST, 5m UT Bot, VWAP, 5m EMAs, normalized vol, and dual-mode ADX/RSI."""
+    if df_5m is None or df_5m.empty or len(df_5m) < 20:
+        return None
+    df_15m = (
+        df_5m[["open", "high", "low", "close", "volume"]]
+        .resample("15min")
+        .agg({"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"})
+        .dropna()
+    )
+    if len(df_15m) < 16:
+        df_15m = df_5m
+
+    last_dt = df_5m.index[-1].date()
+    today_df = df_5m[df_5m.index.date == last_dt]
+    if today_df.empty:
+        today_df = df_5m.tail(20)
+
+    curr_price = float(df_5m["close"].iloc[-1])
+    vol_sum = float(today_df["volume"].sum())
+    if vol_sum > 0:
+        vwap = float((today_df["close"] * today_df["volume"]).sum() / vol_sum)
+    else:
+        tp = (today_df["high"] + today_df["low"] + today_df["close"]) / 3.0
+        vwap = float(tp.mean())
+
+    ema_9_5m = float(df_5m["close"].ewm(span=9, adjust=False).mean().iloc[-1])
+    ema_20_5m = float(df_5m["close"].ewm(span=20, adjust=False).mean().iloc[-1])
+
+    st_p = int(params.get("supertrend_period", 10))
+    st_m = float(params.get("supertrend_mult", 3.0))
+    st_sig, st_val, atr_14 = compute_supertrend_sig(df_15m, period=st_p, mult=st_m)
+    ut_sig = compute_ut_bot_sig(df_5m, key_value=1.0, atr_period=10)
+    adx_15m, rsi_15m = compute_adx_and_rsi(df_15m, period=14)
+    adx_5m, rsi_5m = compute_adx_and_rsi(df_5m, period=14)
+
+    # Bar-normalized volume spike (recent 3 x 5m vs trailing 60-bar positive mean)
+    recent_v = float(today_df["volume"].tail(min(3, len(today_df))).mean())
+    pos_v = df_5m["volume"].tail(60)
+    pos_v = pos_v[pos_v > 0]
+    avg_v = float(pos_v.mean()) if not pos_v.empty else 0.0
+    vol_spike = round(recent_v / avg_v, 2) if avg_v > 0 else 1.2
+
+    # ±0.05% EMA-20 buffer when Spot, VWAP, Supertrend, and UT Bot confirm same bias
+    bull_aligned = curr_price > vwap and (
+        curr_price > ema_20_5m or (st_sig == "BUY" and ut_sig == "BUY" and curr_price >= ema_20_5m * 0.9995)
+    )
+    bear_aligned = curr_price < vwap and (
+        curr_price < ema_20_5m or (st_sig == "SELL" and ut_sig == "SELL" and curr_price <= ema_20_5m * 1.0005)
+    )
+
+    bias = "BULLISH" if (bull_aligned and st_sig == "BUY" and ut_sig == "BUY") else (
+        "BEARISH" if (bear_aligned and st_sig == "SELL" and ut_sig == "SELL") else "NEUTRAL"
+    )
+    vwap_diff_pct = ((curr_price - vwap) / vwap) * 100.0 if vwap > 0 else 0.0
+    ema9_ok = (ema_9_5m >= ema_20_5m * 0.9997) if bias == "BULLISH" else (ema_9_5m <= ema_20_5m * 1.0003)
+
+    return {
+        "price": round(curr_price, 2),
+        "vwap": round(vwap, 2),
+        "vwap_diff_pct": round(vwap_diff_pct, 2),
+        "ema_9_5m": round(ema_9_5m, 2),
+        "ema_20_5m": round(ema_20_5m, 2),
+        "ema9_ok": ema9_ok,
+        "st_sig": st_sig,
+        "st_val": st_val,
+        "ut_sig": ut_sig,
+        "adx_15m": adx_15m,
+        "rsi_15m": rsi_15m,
+        "adx_5m": adx_5m,
+        "rsi_5m": rsi_5m,
+        "vol_spike": vol_spike,
+        "atr_14": atr_14,
+        "bias": bias,
+    }
+
+
+def select_contract_expiry(contracts: list, meta: dict, now_ist: datetime) -> str | None:
+    """
+    Rule #13 Per-Symbol 0DTE Expiry Selector:
+    - NIFTY (Tuesday weekly) & SENSEX (Thursday weekly): never pick same-day 0DTE expiry; shift to next week.
+    - BANKNIFTY (monthly): pick nearest valid current-month expiry (> today if same-day 0DTE).
+    """
+    today_str = now_ist.strftime("%Y-%m-%d")
+    is_zero_dte_day = (now_ist.weekday() == meta["expiry_weekday"]) if meta.get("weekly") else False
+    all_exps = sorted({c["expiry"] for c in contracts if c.get("expiry") and c["expiry"] >= today_str})
+    if not all_exps:
+        return None
+    if meta.get("weekly"):
+        eligible = [e for e in all_exps if e > today_str] if is_zero_dte_day else all_exps
+        return eligible[0] if eligible else all_exps[-1]
+    eligible = [e for e in all_exps if e > today_str]
+    return eligible[0] if eligible else all_exps[0]
+
+
+def fetch_best_option_contract(index_name: str, meta: dict, spot_price: float, side: str, token: str, now_ist: datetime):
+    """
+    Fetches live Option Chain (with 0DTE Rule #13 skip, PCR, OI Walls) and selects
+    ATM or 1-OTM contract strictly prioritizing ₹60-₹190 sweet spot (fallback ₹50-₹240).
+    """
+    encoded = quote(meta["key"], safe="")
+    c_res = requests.get(f"https://api.upstox.com/v2/option/contract?instrument_key={encoded}", headers=upstox_headers(token), timeout=10).json()
     contracts = c_res.get("data", [])
     if not contracts:
         return None
 
-    expiries = sorted({c["expiry"] for c in contracts if c.get("expiry")})
-    if not expiries:
+    target_expiry = select_contract_expiry(contracts, meta, now_ist)
+    if not target_expiry:
         return None
-    nearest_expiry = expiries[0]
 
-    oc_url = f"https://api.upstox.com/v2/option/chain?instrument_key={encoded}&expiry_date={nearest_expiry}"
-    oc_res = requests.get(oc_url, headers=upstox_headers(token), timeout=10).json()
+    oc_res = requests.get(
+        f"https://api.upstox.com/v2/option/chain?instrument_key={encoded}&expiry_date={target_expiry}",
+        headers=upstox_headers(token),
+        timeout=10,
+    ).json()
     chain = oc_res.get("data", [])
     if not chain:
         return None
 
-    total_pe_oi = sum(row.get("put_options", {}).get("market_data", {}).get("oi", 0) for row in chain)
-    total_ce_oi = sum(row.get("call_options", {}).get("market_data", {}).get("oi", 0) for row in chain)
+    total_pe_oi = sum(int(r.get("put_options", {}).get("market_data", {}).get("oi") or 0) for r in chain)
+    total_ce_oi = sum(int(r.get("call_options", {}).get("market_data", {}).get("oi") or 0) for r in chain)
     pcr = round(total_pe_oi / max(total_ce_oi, 1), 2)
 
-    atm_strike = round(spot_price / step) * step
-    best_row = min(chain, key=lambda r: abs(r.get("strike_price", 0) - atm_strike))
-    opt_block = best_row.get("call_options" if side == "CE" else "put_options", {})
-    premium = opt_block.get("market_data", {}).get("ltp", 0)
-    opt_key = opt_block.get("instrument_key", "")
+    # Top Call / Put OI Walls for 0.15% room guard
+    call_wall = max(chain, key=lambda r: int(r.get("call_options", {}).get("market_data", {}).get("oi") or 0)).get("strike_price", 0.0)
+    put_wall = max(chain, key=lambda r: int(r.get("put_options", {}).get("market_data", {}).get("oi") or 0)).get("strike_price", 0.0)
+
+    step = meta["step"]
+    atm_k = round(spot_price / step) * step
+    otm_dir = 1 if side == "CE" else -1
+    pref_strikes = [atm_k, atm_k + otm_dir * step, atm_k + 2 * otm_dir * step, atm_k - otm_dir * step]
+
+    by_strike = {float(r.get("strike_price") or 0.0): r for r in chain}
+    opt_key_field = "call_options" if side == "CE" else "put_options"
+    candidates = []
+    for idx, k in enumerate(pref_strikes):
+        row = by_strike.get(float(k))
+        if not row:
+            continue
+        blk = row.get(opt_key_field) or {}
+        ltp = float((blk.get("market_data") or {}).get("ltp") or 0.0)
+        okey = blk.get("instrument_key") or ""
+        if ltp > 0 and okey:
+            candidates.append((idx, float(k), ltp, okey))
+
+    if not candidates:
+        return None
+
+    atm_1otm_sweet = [c for c in candidates if c[0] <= 1 and 60.0 <= c[2] <= 190.0]
+    sweet = [c for c in candidates if 60.0 <= c[2] <= 190.0]
+    usable = [c for c in candidates if 50.0 <= c[2] <= 240.0]
+    if atm_1otm_sweet:
+        picked = sorted(atm_1otm_sweet, key=lambda c: (abs(c[2] - 125.0), c[0]))[0]
+    elif sweet:
+        picked = sorted(sweet, key=lambda c: (abs(c[2] - 125.0), c[0]))[0]
+    elif usable:
+        picked = sorted(usable, key=lambda c: (0 if c[0] <= 1 else 1, abs(c[2] - 125.0), c[0]))[0]
+    else:
+        picked = candidates[0]
+
+    max_cap = 1650.0 if index_name == "BANKNIFTY" else 750.0
+    if picked[2] > max_cap:
+        return None
+
+    # Fetch 5m option candles to verify ATM/contract volume surge & 5m breakout high
+    opt_vol_spike = 0.0
+    opt_5m_high = picked[2]
+    try:
+        opt_df = fetch_5m_candles(picked[3], token, days_back=2)
+        if not opt_df.empty and len(opt_df) >= 3:
+            opt_5m_high = float(opt_df["high"].iloc[-1] or picked[2])
+            vols = opt_df["volume"].tolist()
+            recent_v = float(vols[-1] or 0.0)
+            prior = [float(v) for v in vols[-11:-1] if float(v) > 0]
+            if prior and recent_v > 0:
+                opt_vol_spike = round(recent_v / (sum(prior) / len(prior)), 2)
+    except Exception:
+        pass
 
     return {
-        "expiry": nearest_expiry,
-        "strike": best_row.get("strike_price", atm_strike),
+        "expiry": target_expiry,
+        "strike": picked[1],
         "side": side,
-        "premium": premium,
-        "opt_key": opt_key,
+        "premium": picked[2],
+        "opt_key": picked[3],
         "pcr": pcr,
+        "call_wall": float(call_wall or 0.0),
+        "put_wall": float(put_wall or 0.0),
+        "opt_vol_spike": opt_vol_spike,
+        "opt_5m_high": round(opt_5m_high, 1),
     }
+
+
+def _already_open_trade(contract_label: str, base_sym: str, today_str: str) -> bool:
+    if not supabase:
+        return False
+    try:
+        r1 = supabase.table("bq_trades").select("id").eq("symbol", contract_label).eq("status", "OPEN").execute()
+        if r1.data:
+            return True
+        r2 = (
+            supabase.table("morning_trades")
+            .select("id")
+            .eq("trade_date", today_str)
+            .eq("symbol", base_sym)
+            .eq("status", "OPEN")
+            .execute()
+        )
+        return bool(r2.data)
+    except Exception:
+        return False
+
+
+def persist_signal_to_supabase(signal: dict):
+    """Writes signal cleanly to BOTH `bq_trades` (exact live schema) AND `morning_trades` + `paper_trades`."""
+    if not supabase:
+        return
+    contract_label = signal["contract_label"]
+    try:
+        supabase.table("bq_trades").insert({
+            "symbol": contract_label,
+            "instrument_key": signal["instrument_key"],
+            "side": signal["side_action"],
+            "entry_price": signal["entry"],
+            "stop_loss": signal["sl"],
+            "target_1": signal["t1"],
+            "target_2": signal["t2"],
+            "status": "OPEN",
+            "strategy_reason": signal["strategy_reason"],
+            "segment": signal["bq_segment"],
+            "option_type": signal.get("option_type"),
+            "strike_price": signal.get("strike"),
+            "expiry_date": signal.get("expiry"),
+        }).execute()
+    except Exception as e:
+        logging.error(f"bq_trades insert error ({contract_label}): {e}")
+
+    reason_text = f"{signal['action_text']} | {signal['strategy_reason']}"
+    if signal.get("t3"):
+        reason_text += f" | T3: ₹{signal['t3']}"
+
+    mt_payload = {
+        "trade_date": signal["trade_date"],
+        "symbol": signal["base_symbol"],
+        "exchange": signal["exchange"],
+        "instrument": signal["instrument"],
+        "action": signal["action_text"],
+        "side": signal["side_action"],
+        "direction": signal["direction"],
+        "lots": signal["lots"],
+        "lot_size": signal["lot_size"],
+        "quantity": signal["quantity"],
+        "is_paper": True,
+        "expiry_date": signal.get("expiry"),
+        "strike": signal.get("strike"),
+        "option_type": signal.get("option_type"),
+        "entry_price": signal["entry"],
+        "stop_loss": signal["sl"],
+        "target_1": signal["t1"],
+        "target_2": signal["t2"],
+        "pnl": 0.0,
+        "status": "OPEN",
+        "outcome": "PENDING",
+        "timeframe": signal["timeframe"],
+        "strategy": signal["strategy"][:100],
+        "confidence": signal["confidence"],
+        "reason": reason_text,
+    }
+    try:
+        supabase.table("morning_trades").insert(mt_payload).execute()
+    except Exception as e:
+        logging.warning(f"morning_trades mirror notice ({contract_label}): {e}")
+
+    pt_payload = {
+        "trade_date": signal["trade_date"],
+        "symbol": signal["base_symbol"],
+        "side": signal["side_action"],
+        "direction": signal["direction"],
+        "quantity": signal["quantity"],
+        "entry_price": signal["entry"],
+        "stop_loss": signal["sl"],
+        "target_1": signal["t1"],
+        "target_2": signal["t2"],
+        "pnl": 0.0,
+        "status": "OPEN",
+        "outcome": "PENDING",
+        "reason": reason_text,
+    }
+    try:
+        supabase.table("paper_trades").insert(pt_payload).execute()
+    except Exception as e:
+        logging.warning(f"paper_trades mirror notice ({contract_label}): {e}")
+
 
 # --- SCANNER LOGIC ---
 async def run_market_scan(bot, chat_id: int, manual: bool = False):
     cfg = get_config()
-    token = cfg.get("upstox_token", "")
+    token = resolve_active_token(cfg)
     if not token:
         if manual:
-            await bot.send_message(chat_id, "⚠️ Upstox token missing. Use /login for 1-Tap Login.")
+            await bot.send_message(chat_id, "⚠️ Upstox token missing/expired. Use /login for 1-Tap Login.")
         return
 
-    signals_sent = 0
+    now_ist = datetime.now(IST)
+    today_str = now_ist.strftime("%Y-%m-%d")
+    params_map = get_optimized_params_map()
+    vix = fetch_india_vix(token)
     rules_count = get_active_rules_count()
+    signals_sent = 0
 
-    # 1. Scan Nifty, BankNifty & Sensex Options (CE/PE) with PCR Filter
+    # Pre-compute Index metrics concurrently so NIFTY vs BANKNIFTY consensus can be checked
+    index_metrics = {}
     for name, meta in INDICES.items():
         try:
-            df = fetch_intraday_candles(meta["key"], token)
-            if len(df) < 20:
+            df_5m = fetch_5m_candles(meta["key"], token, days_back=4)
+            params, _ = get_symbol_params(name, params_map)
+            m = analyze_symbol_metrics(df_5m, params, is_index=True)
+            if m:
+                index_metrics[name] = (m, params)
+        except Exception as e:
+            logging.error(f"Index fetch error {name}: {e}")
+
+    nf_bias = (index_metrics.get("NIFTY", ({}, {}))[0]).get("bias", "NEUTRAL")
+    bnf_bias = (index_metrics.get("BANKNIFTY", ({}, {}))[0]).get("bias", "NEUTRAL")
+    conflicted_indices = nf_bias in ("BULLISH", "BEARISH") and bnf_bias in ("BULLISH", "BEARISH") and nf_bias != bnf_bias
+
+    # 1. Index Options (NIFTY Tuesday, SENSEX Thursday, BANKNIFTY Monthly)
+    for name, meta in INDICES.items():
+        try:
+            if name not in index_metrics or conflicted_indices:
                 continue
-            params = get_symbol_params(name)
-            df = compute_indicators(df, params)
-            last = df.iloc[-2]  # Closed 5-min candle
-            prev_high = df["high"].iloc[-17:-2].max()
-            prev_low = df["low"].iloc[-17:-2].min()
-
-            side = None
-            if last["close"] > prev_high and last["st_dir"] == 1 and params["rsi_min"] <= last["rsi"] <= params["rsi_max"]:
-                side = "CE"
-            elif last["close"] < prev_low and last["st_dir"] == -1 and (100 - params["rsi_max"]) <= last["rsi"] <= (100 - params["rsi_min"]):
-                side = "PE"
-
-            if not side:
+            m, params = index_metrics[name]
+            bias = m["bias"]
+            if bias not in ("BULLISH", "BEARISH"):
                 continue
 
-            opt = get_nearest_expiry_and_option(meta["key"], last["close"], meta["step"], side, token)
+            if vix < 10.8 and abs(m["vwap_diff_pct"]) < 0.20:
+                continue
+
+            rsi_min = min(float(params.get("rsi_min") or 40.0), 42.0)
+            rsi_max = max(float(params.get("rsi_max") or 73.0), 73.0)
+            if bias == "BULLISH" and not (rsi_min <= m["rsi_15m"] <= rsi_max):
+                continue
+            if bias == "BEARISH" and not ((100.0 - rsi_max) <= m["rsi_15m"] <= (100.0 - rsi_min)):
+                continue
+
+            side = "CE" if bias == "BULLISH" else "PE"
+            opt = fetch_best_option_contract(name, meta, m["price"], side, token, now_ist)
             if not opt or opt["premium"] <= 0:
                 continue
 
-            # PCR Confirmation Filter
-            if side == "CE" and opt["pcr"] < float(params["pcr_bull_min"]):
+            # Dual-mode trigger: 15m ADX >= 18 OR 5m INDEX_SCALP (5m EMA9/20 + 5m ADX >= 16 or opt vol >= 1.2x)
+            scalp_ok = bool(m["ema9_ok"] and (m["adx_5m"] >= 16.0 or opt["opt_vol_spike"] >= 1.2))
+            if m["adx_15m"] < 18.0 and not scalp_ok:
                 continue
-            if side == "PE" and opt["pcr"] > float(params["pcr_bear_max"]):
+            mode_label = "5m INDEX_SCALP" if m["adx_15m"] < 18.0 else "15m TREND_ORB"
+
+            # PCR & 0.15% OI Wall room guard
+            pcr_bull_min = max(0.68, min(float(params.get("pcr_bull_min") or 0.72), 0.75))
+            pcr_bear_max = min(1.40, max(float(params.get("pcr_bear_max") or 1.35), 1.30))
+            if side == "CE" and opt["pcr"] < pcr_bull_min:
+                continue
+            if side == "PE" and opt["pcr"] > pcr_bear_max:
+                continue
+            if side == "CE" and opt["call_wall"] > m["price"] and ((opt["call_wall"] - m["price"]) / m["price"]) < 0.0015:
+                continue
+            if side == "PE" and opt["put_wall"] > 0 and m["price"] > opt["put_wall"] and ((m["price"] - opt["put_wall"]) / m["price"]) < 0.0015:
                 continue
 
             entry = round(opt["premium"], 2)
-            sl = round(entry * 0.80, 2)
-            t1 = round(entry * 1.25, 2)
-            t2 = round(entry * 1.50, 2)
+            sl, t1, t2, t3, sl_pct = compute_scalp_option_levels(entry, vix=vix)
+            abv = round(opt["opt_5m_high"] if entry < opt["opt_5m_high"] <= entry * 1.05 else entry * 1.01, 1)
             contract_label = f"{name} {opt['expiry']} {int(opt['strike'])} {side}"
 
-            # Avoid duplicate open trade
-            existing = supabase.table("bq_trades").select("id").eq("symbol", contract_label).eq("status", "OPEN").execute()
-            if existing.data:
+            if _already_open_trade(contract_label, name, today_str):
                 continue
 
-            supabase.table("bq_trades").insert({
-                "symbol": contract_label,
-                "segment": "OPTIDX",
-                "option_type": side,
-                "strike_price": opt["strike"],
-                "expiry_date": opt["expiry"],
+            signal_data = {
+                "contract_label": contract_label,
+                "base_symbol": name,
+                "exchange": meta["exchange"],
+                "instrument": "OPT",
+                "bq_segment": "OPTIDX",
                 "instrument_key": opt["opt_key"],
-                "entry_price": entry,
-                "sl_price": sl,
-                "t1_price": t1,
-                "t2_price": t2,
-                "status": "OPEN",
-            }).execute()
+                "action_text": f"BUY {name} {int(opt['strike'])} {side}",
+                "side_action": "BUY",
+                "direction": bias,
+                "lots": 1,
+                "lot_size": meta["lot"],
+                "quantity": meta["lot"],
+                "option_type": side,
+                "strike": opt["strike"],
+                "expiry": opt["expiry"],
+                "entry": entry,
+                "sl": sl,
+                "t1": t1,
+                "t2": t2,
+                "t3": t3,
+                "trade_date": today_str,
+                "timeframe": "5m" if mode_label == "5m INDEX_SCALP" else "15m",
+                "strategy": f"{mode_label} | ST={m['st_sig']} + UT={m['ut_sig']} + VWAP",
+                "confidence": 88 if mode_label == "15m TREND_ORB" else 84,
+                "strategy_reason": f"{mode_label} | ABV ₹{abv} | PCR {opt['pcr']} | 5m ADX {m['adx_5m']} | OptVol {opt['opt_vol_spike']}x",
+            }
+            persist_signal_to_supabase(signal_data)
 
             msg = (
-                f"🔥 *BHARAT QUANT OPTION SIGNAL*\n"
+                f"🔥 *BHARAT QUANT OPTION SIGNAL ({mode_label})*\n"
                 f"📌 *Contract:* `{contract_label}` ({'CALL' if side == 'CE' else 'PUT'})\n"
                 f"• *Expiry:* {opt['expiry']} | *Strike:* {int(opt['strike'])}\n"
-                f"• *Spot Price:* ₹{last['close']:.2f} | *Lot Size:* {meta['lot']}\n"
-                f"• *Buy Premium:* ₹{entry}\n"
-                f"• *Stop-Loss:* ₹{sl} (-20%)\n"
-                f"• *Target 1:* ₹{t1} | *Target 2:* ₹{t2}\n"
-                f"• *Option Chain PCR:* {opt['pcr']} | *AI Rules Active:* {rules_count}\n"
-                f"• *Time:* {datetime.now(IST).strftime('%I:%M %p IST')}"
+                f"• *Spot:* ₹{m['price']:.2f} | *VWAP:* ₹{m['vwap']:.2f} | *Lot:* {meta['lot']}\n"
+                f"• *Buy Premium:* ₹{entry} (*Trigger ABV ₹{abv}*)\n"
+                f"• *Stop-Loss:* ₹{sl} (-{int(sl_pct * 100)}%)\n"
+                f"• *Targets:* T1 ₹{t1} (+18% ⏩ Trail SL to Cost) | T2 ₹{t2} (+32%) | T3 ₹{t3} (+55%)\n"
+                f"• *PCR:* {opt['pcr']} | *VIX:* {vix} | *AI Rules:* {rules_count}\n"
+                f"• *Time:* {now_ist.strftime('%I:%M %p IST')}"
             )
             await bot.send_message(chat_id, msg, parse_mode="Markdown")
             signals_sent += 1
         except Exception as e:
             logging.error(f"Index scan error {name}: {e}")
 
-    # 2. Scan Top F&O Stocks (Futures / Equity Breakout)
+    # 2. Validated Cash Equity (EQ) Breakouts / Breakdowns
     for sym, key in FO_STOCKS.items():
         try:
-            df = fetch_intraday_candles(key, token)
-            if len(df) < 20:
+            params, is_validated = get_symbol_params(sym, params_map)
+            if not is_validated:
                 continue
-            params = get_symbol_params(sym)
-            df = compute_indicators(df, params)
-            last = df.iloc[-2]
-            prev_high = df["high"].iloc[-17:-2].max()
-            avg_vol = df["volume"].iloc[-17:-2].mean()
+            df_5m = fetch_5m_candles(key, token, days_back=4)
+            m = analyze_symbol_metrics(df_5m, params, is_index=False)
+            if not m or m["bias"] not in ("BULLISH", "BEARISH"):
+                continue
+            if m["adx_15m"] < 18.0 or m["vol_spike"] < 1.2:
+                continue
 
-            if last["close"] > prev_high and last["st_dir"] == 1 and params["rsi_min"] <= last["rsi"] <= params["rsi_max"] and last["volume"] > 1.5 * avg_vol:
-                entry = round(last["close"], 2)
-                atr = last["atr"]
-                sl = round(entry - float(params["atr_sl_mult"]) * atr, 2)
-                t1 = round(entry + float(params["atr_t1_mult"]) * atr, 2)
-                t2 = round(entry + float(params["atr_t2_mult"]) * atr, 2)
+            bias = m["bias"]
+            rsi_min = min(float(params.get("rsi_min") or 40.0), 42.0)
+            rsi_max = max(float(params.get("rsi_max") or 73.0), 73.0)
+            if bias == "BULLISH" and not (rsi_min <= m["rsi_15m"] <= rsi_max):
+                continue
+            if bias == "BEARISH" and not ((100.0 - rsi_max) <= m["rsi_15m"] <= (100.0 - rsi_min)):
+                continue
 
-                existing = supabase.table("bq_trades").select("id").eq("symbol", f"{sym} FUT/EQ").eq("status", "OPEN").execute()
-                if existing.data:
-                    continue
+            entry = m["price"]
+            sl_dist = max(float(params.get("atr_sl_mult") or 1.5) * m["atr_14"], entry * 0.010)
+            t2_mult = max(1.0, float(params.get("atr_t2_mult") or 2.0))
+            t1_mult = max(1.0, float(params.get("atr_t1_mult") or round(t2_mult * 0.6, 2)))
+            is_bull = (bias == "BULLISH")
+            sl = round(entry - sl_dist if is_bull else entry + sl_dist, 2)
+            t1 = round(entry + sl_dist * t1_mult if is_bull else entry - sl_dist * t1_mult, 2)
+            t2 = round(entry + sl_dist * t2_mult if is_bull else entry - sl_dist * t2_mult, 2)
+            shares = 50 if entry < 1000 else 25
+            action_text = f"BUY {sym} ({shares} SHARES)" if is_bull else f"SELL (MIS) {sym} ({shares} SHARES)"
+            contract_label = f"{sym} EQ"
 
-                supabase.table("bq_trades").insert({
-                    "symbol": f"{sym} FUT/EQ",
-                    "segment": "FUTSTK",
-                    "instrument_key": key,
-                    "entry_price": entry,
-                    "sl_price": sl,
-                    "t1_price": t1,
-                    "t2_price": t2,
-                    "status": "OPEN",
-                }).execute()
+            if _already_open_trade(contract_label, sym, today_str):
+                continue
 
-                msg = (
-                    f"📈 *BHARAT QUANT F&O BREAKOUT*\n"
-                    f"📌 *Stock / Futures:* `{sym}` (Current Month Future / Cash)\n"
-                    f"• *Entry:* ₹{entry}\n"
-                    f"• *Stop-Loss:* ₹{sl}\n"
-                    f"• *Target 1:* ₹{t1} | *Target 2:* ₹{t2}\n"
-                    f"• *RSI:* {last['rsi']:.1f} | *Brain Params:* Walk-Forward Synced\n"
-                    f"• *Time:* {datetime.now(IST).strftime('%I:%M %p IST')}"
-                )
-                await bot.send_message(chat_id, msg, parse_mode="Markdown")
-                signals_sent += 1
+            signal_data = {
+                "contract_label": contract_label,
+                "base_symbol": sym,
+                "exchange": "NSE",
+                "instrument": "EQ",
+                "bq_segment": "EQ",
+                "instrument_key": key,
+                "action_text": action_text,
+                "side_action": "BUY" if is_bull else "SELL",
+                "direction": bias,
+                "lots": shares,
+                "lot_size": 1,
+                "quantity": shares,
+                "option_type": None,
+                "strike": None,
+                "expiry": None,
+                "entry": entry,
+                "sl": sl,
+                "t1": t1,
+                "t2": t2,
+                "t3": None,
+                "trade_date": today_str,
+                "timeframe": "15m",
+                "strategy": f"Walk-Forward EQ | ST={m['st_sig']} + UT={m['ut_sig']} + VWAP",
+                "confidence": 82,
+                "strategy_reason": f"15m ADX {m['adx_15m']} | Vol {m['vol_spike']}x | RSI {m['rsi_15m']}",
+            }
+            persist_signal_to_supabase(signal_data)
+
+            msg = (
+                f"📈 *BHARAT QUANT CASH EQ SIGNAL*\n"
+                f"📌 *Setup:* `{action_text}`\n"
+                f"• *Entry:* ₹{entry} | *VWAP:* ₹{m['vwap']:.2f}\n"
+                f"• *Stop-Loss:* ₹{sl} (Min 1.0% Breathable SL)\n"
+                f"• *Target 1:* ₹{t1} | *Target 2:* ₹{t2}\n"
+                f"• *ADX:* {m['adx_15m']} | *Vol:* {m['vol_spike']}x | *RSI:* {m['rsi_15m']}\n"
+                f"• *Time:* {now_ist.strftime('%I:%M %p IST')}"
+            )
+            await bot.send_message(chat_id, msg, parse_mode="Markdown")
+            signals_sent += 1
         except Exception as e:
             logging.error(f"Stock scan error {sym}: {e}")
 
     if manual:
         await bot.send_message(
             chat_id,
-            f"✅ *Manual Scan Complete*\n• Indices Scanned: NIFTY, BANKNIFTY, SENSEX\n• F&O Stocks Scanned: {len(FO_STOCKS)}\n• New Signals Found: {signals_sent}\n• Synced AI Rules: {rules_count}",
+            f"✅ *Manual Scan Complete*\n• Indices: NIFTY, BANKNIFTY, SENSEX\n• Validated F&O Stocks: {len(params_map)}\n• New Signals Found: {signals_sent}\n• VIX: {vix} | Synced AI Rules: {rules_count}",
             parse_mode="Markdown",
         )
+
 
 # --- TELEGRAM COMMANDS ---
 def build_login_keyboard():
@@ -373,18 +943,21 @@ def build_login_keyboard():
     )
     return InlineKeyboardMarkup([[InlineKeyboardButton("🔐 1-Tap Login to Upstox", url=login_url)]])
 
+
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
-    update_config({"chat_id": chat_id})
+    update_config({"chat_id": chat_id, "telegram_chat_id": chat_id})
     await update.message.reply_text(
         "🚀 *Bharat Quant 24/7 Cloud Bot Active!*\n\n"
         "• `/login` — 1-Tap Phone Login (No Copy-Paste)\n"
-        "• `/scan` — Live Nifty, BankNifty, Sensex Options & F&O Scan\n"
+        "• `/scan` — Live Nifty, BankNifty, Sensex 5m Scalp & EQ Scan\n"
         "• `/positions` — Active Option & F&O Trades\n"
-        "• `/brain` — Check Synced Walk-Forward Params & AI Rules",
+        "• `/brain` — Check Synced Walk-Forward Params & AI Rules\n"
+        "• `/pause` / `/resume` — Toggle Auto Scanner Alerts",
         parse_mode="Markdown",
         reply_markup=build_login_keyboard() if UPSTOX_API_KEY else None,
     )
+
 
 async def cmd_login(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not UPSTOX_API_KEY:
@@ -396,36 +969,57 @@ async def cmd_login(update: Update, context: ContextTypes.DEFAULT_TYPE):
         reply_markup=build_login_keyboard(),
     )
 
+
 async def cmd_token(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args:
         await update.message.reply_text("Usage: `/token YOUR_ACCESS_TOKEN` ya `/login` use karein.", parse_mode="Markdown")
         return
-    update_config({"upstox_token": context.args[0].strip(), "updated_at": datetime.now(IST).isoformat()})
-    await update.message.reply_text("✅ *Upstox Token Saved!*", parse_mode="Markdown")
+    save_dual_upstox_token(context.args[0].strip())
+    await update.message.reply_text("✅ *Upstox Token Saved (Dual Columns Synced)!*", parse_mode="Markdown")
+
 
 async def cmd_scan(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("🔍 Scanning NIFTY, BANKNIFTY, SENSEX Option Chains & F&O Stocks...")
+    await update.message.reply_text("🔍 Scanning NIFTY (Tue), SENSEX (Thu), BANKNIFTY 5m Scalps & F&O Stocks...")
     await run_market_scan(context.bot, update.effective_chat.id, manual=True)
 
+
 async def cmd_positions(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not supabase:
+        await update.message.reply_text("⚠️ Supabase configured nahi hai.")
+        return
     res = supabase.table("bq_trades").select("*").eq("status", "OPEN").execute()
     if not res.data:
         await update.message.reply_text("📭 Abhi koi OPEN position nahi hai.")
         return
     lines = ["📊 *OPEN POSITIONS:*"]
     for t in res.data:
-        lines.append(f"• `{t['symbol']}` | Entry: ₹{t['entry_price']} | SL: ₹{t['sl_price']} | T1: ₹{t['t1_price']}")
+        sl_v = t.get("stop_loss") or t.get("sl_price")
+        t1_v = t.get("target_1") or t.get("t1_price")
+        lines.append(f"• `{t['symbol']}` | Entry: ₹{t['entry_price']} | SL: ₹{sl_v} | T1: ₹{t1_v}")
     await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
 
+
 async def cmd_brain(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    params_res = supabase.table("optimized_params").select("symbol").execute()
+    params_map = get_optimized_params_map()
     rules_count = get_active_rules_count()
     await update.message.reply_text(
         f"🧠 *Bharat Quant Cloud Brain Status*\n"
-        f"• Walk-Forward Symbols Synced: `{len(params_res.data)}`\n"
-        f"• Active Learned AI Rules: `{rules_count}/20`",
+        f"• Walk-Forward Symbols Synced: `{len(params_map)}`\n"
+        f"• Active Learned AI Rules: `{rules_count}/20`\n"
+        f"• Index Modes: `NIFTY (Tue) + SENSEX (Thu) + BANKNIFTY` (`5m INDEX_SCALP` + `15m TREND`)",
         parse_mode="Markdown",
     )
+
+
+async def cmd_pause(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    update_config({"is_paused": True, "updated_at": datetime.now(IST).isoformat()})
+    await update.message.reply_text("⏸️ *Auto Scanner Paused.* Use `/resume` to restart.", parse_mode="Markdown")
+
+
+async def cmd_resume(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    update_config({"is_paused": False, "updated_at": datetime.now(IST).isoformat()})
+    await update.message.reply_text("▶️ *Auto Scanner Resumed!*", parse_mode="Markdown")
+
 
 # --- BACKGROUND SCHEDULER ---
 async def scheduler_loop(app: Application):
@@ -435,7 +1029,7 @@ async def scheduler_loop(app: Application):
         try:
             now = datetime.now(IST)
             cfg = get_config()
-            chat_id = cfg.get("chat_id")
+            chat_id = cfg.get("chat_id") or cfg.get("telegram_chat_id")
 
             # 9:00 AM IST 1-Tap Login Reminder
             if chat_id and now.weekday() < 5 and now.hour == 9 and now.minute == 0 and last_reminder_date != now.date():
@@ -447,8 +1041,8 @@ async def scheduler_loop(app: Application):
                     reply_markup=build_login_keyboard() if UPSTOX_API_KEY else None,
                 )
 
-            # Every 5 minutes between 9:20 AM and 3:10 PM IST
-            if chat_id and now.weekday() < 5:
+            # Every 5 minutes between 9:20 AM and 3:10 PM IST (when not paused)
+            if chat_id and not cfg.get("is_paused") and now.weekday() < 5:
                 mins = now.hour * 60 + now.minute
                 if 560 <= mins <= 910 and now.minute % 5 == 0 and now.minute != last_scan_minute:
                     last_scan_minute = now.minute
@@ -457,8 +1051,10 @@ async def scheduler_loop(app: Application):
             logging.error(f"Scheduler error: {e}")
         await asyncio.sleep(20)
 
+
 async def post_init(app: Application):
     asyncio.create_task(scheduler_loop(app))
+
 
 def main():
     Thread(target=start_http_server, daemon=True).start()
@@ -471,8 +1067,11 @@ def main():
     app.add_handler(CommandHandler("scan", cmd_scan))
     app.add_handler(CommandHandler("positions", cmd_positions))
     app.add_handler(CommandHandler("brain", cmd_brain))
-    logging.info("Bharat Quant 24/7 Cloud Bot (Options + 1-Tap Login + Brain Sync) is running...")
+    app.add_handler(CommandHandler("pause", cmd_pause))
+    app.add_handler(CommandHandler("resume", cmd_resume))
+    logging.info("Bharat Quant 24/7 Cloud Bot (SENSEX+NIFTY 5m Scalp + Brain Sync) is running...")
     app.run_polling(drop_pending_updates=True)
+
 
 if __name__ == "__main__":
     main()
