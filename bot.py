@@ -1,4 +1,5 @@
 import os
+import re
 import json
 import time
 import base64
@@ -14,7 +15,7 @@ from threading import Thread
 from zoneinfo import ZoneInfo
 
 from supabase import create_client, Client
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import BotCommand, Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import Application, CommandHandler, ContextTypes
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -94,6 +95,20 @@ DEFAULT_CALIBRATED_PARAMS = {
     "pcr_bull_min": 0.72,
     "pcr_bear_max": 1.35,
 }
+
+BOT_COMMANDS = [
+    BotCommand("start", "🚀 Start Bharat Quant Cloud Bot & check status"),
+    BotCommand("login", "🔐 1-Tap Upstox login & refresh daily token"),
+    BotCommand("scan", "🔍 Run live NIFTY, SENSEX, BANKNIFTY & F&O scan"),
+    BotCommand("positions", "📊 View active open trades & trailed SL"),
+    BotCommand("pnl", "💰 View today's realized P&L & win rate"),
+    BotCommand("brain", "🧠 Check synced AI rules & validated symbols"),
+    BotCommand("pause", "⏸️ Pause automated 5m market scanner"),
+    BotCommand("resume", "▶️ Resume automated 5m market scanner"),
+]
+
+# In-memory milestone guard preventing duplicate alerts within a session
+_TRADE_MONITOR_STATE: dict[str, dict] = {}
 
 
 # --- TOKEN & SUPABASE HELPERS ---
@@ -312,6 +327,62 @@ def fetch_5m_candles(instrument_key: str, token: str, days_back: int = 4) -> pd.
     return _candles_list_to_df(merged)
 
 
+def fetch_live_quote_and_1m_hl(instrument_key: str, token: str) -> dict | None:
+    """Fetches live LTP and latest 1-minute candle high/low for an instrument_key."""
+    if not instrument_key or not token:
+        return None
+    encoded = quote(instrument_key, safe="")
+    ltp = 0.0
+    candle_high = 0.0
+    candle_low = 0.0
+    candle_close = 0.0
+
+    try:
+        r_ltp = requests.get(
+            f"https://api.upstox.com/v2/market-quote/ltp?instrument_key={encoded}",
+            headers=upstox_headers(token),
+            timeout=8,
+        )
+        if r_ltp.status_code == 200:
+            data = r_ltp.json().get("data", {}) or {}
+            for v in data.values():
+                val = float(v.get("last_price") or 0.0)
+                if val > 0:
+                    ltp = val
+                    break
+    except Exception:
+        pass
+
+    for intra_1m_url in (
+        f"https://api.upstox.com/v3/historical-candle/intraday/{encoded}/minutes/1",
+        f"https://api.upstox.com/v2/historical-candle/intraday/{encoded}/1minute",
+    ):
+        try:
+            r_1m = requests.get(intra_1m_url, headers=upstox_headers(token), timeout=8)
+            if r_1m.status_code == 200:
+                raw_1m = r_1m.json().get("data", {}).get("candles", []) or []
+                df_1m = _candles_list_to_df(raw_1m)
+                if not df_1m.empty:
+                    latest = df_1m.iloc[-1]
+                    candle_high = float(latest["high"] or 0.0)
+                    candle_low = float(latest["low"] or 0.0)
+                    candle_close = float(latest["close"] or 0.0)
+                    break
+        except Exception:
+            pass
+
+    eff_ltp = ltp if ltp > 0 else candle_close
+    if eff_ltp <= 0 and candle_high <= 0:
+        return None
+    eff_high = max(x for x in (candle_high, eff_ltp) if x > 0)
+    eff_low = min(x for x in (candle_low, eff_ltp) if x > 0)
+    return {
+        "ltp": round(eff_ltp, 2),
+        "high": round(eff_high, 2),
+        "low": round(eff_low, 2),
+    }
+
+
 def fetch_india_vix(token: str) -> float:
     try:
         enc = quote("NSE_INDEX|India VIX", safe="")
@@ -486,7 +557,7 @@ def analyze_symbol_metrics(df_5m: pd.DataFrame, params: dict, is_index: bool = F
     return {
         "price": round(curr_price, 2),
         "vwap": round(vwap, 2),
-        "vwap_diff_pct": round(vwap_diff_pct, 2),
+        "vwap_diff_pct": round(vwap_diff_pct, 3),
         "ema_9_5m": round(ema_9_5m, 2),
         "ema_20_5m": round(ema_20_5m, 2),
         "ema9_ok": ema9_ok,
@@ -501,6 +572,34 @@ def analyze_symbol_metrics(df_5m: pd.DataFrame, params: dict, is_index: bool = F
         "atr_14": atr_14,
         "bias": bias,
     }
+
+
+def passes_index_scalp_vwap_gate(m: dict, opt_vol_spike: float) -> bool:
+    """
+    Enforces the 0.05% VWAP separation buffer on 5m INDEX_SCALP with fast-momentum override:
+    15m Supertrend + 5m UT Bot + 5m EMA(9/20) aligned in the same direction AND
+    (5m ADX(14) >= 20.0 OR ATM option volume >= 1.5x 10-bar average).
+    """
+    if abs(float(m.get("vwap_diff_pct") or 0.0)) >= 0.05:
+        return True
+    bias = m.get("bias")
+    if bias == "BULLISH":
+        dir_aligned = (
+            m.get("st_sig") == "BUY"
+            and m.get("ut_sig") == "BUY"
+            and float(m.get("ema_9_5m") or 0.0) > float(m.get("ema_20_5m") or 0.0)
+        )
+    elif bias == "BEARISH":
+        dir_aligned = (
+            m.get("st_sig") == "SELL"
+            and m.get("ut_sig") == "SELL"
+            and float(m.get("ema_9_5m") or 0.0) < float(m.get("ema_20_5m") or 0.0)
+        )
+    else:
+        dir_aligned = False
+    if not dir_aligned:
+        return False
+    return float(m.get("adx_5m") or 0.0) >= 20.0 or float(opt_vol_spike or 0.0) >= 1.5
 
 
 def select_contract_expiry(contracts: list, meta: dict, now_ist: datetime) -> str | None:
@@ -521,10 +620,56 @@ def select_contract_expiry(contracts: list, meta: dict, now_ist: datetime) -> st
     return eligible[0] if eligible else all_exps[0]
 
 
+def _pick_best_inst(index_name: str, step: float, spot_price: float, side: str, chain: list) -> tuple[int, float, float, str] | None:
+    """
+    Selects best option strike within the ₹60-₹220 sweet spot.
+    Scans ATM through 4-OTM (+ 1-ITM fallback) for SENSEX and BANKNIFTY, and up to 2-OTM for NIFTY.
+    """
+    if not chain or step <= 0:
+        return None
+    atm_k = round(spot_price / step) * step
+    otm_dir = 1 if side == "CE" else -1
+    max_otm = 4 if index_name in ("SENSEX", "BANKNIFTY") else 2
+    pref_strikes = [atm_k + i * otm_dir * step for i in range(max_otm + 1)] + [atm_k - otm_dir * step]
+
+    by_strike = {float(r.get("strike_price") or 0.0): r for r in chain}
+    opt_key_field = "call_options" if side == "CE" else "put_options"
+    candidates = []
+    for idx, k in enumerate(pref_strikes):
+        row = by_strike.get(float(k))
+        if not row:
+            continue
+        blk = row.get(opt_key_field) or {}
+        ltp = float((blk.get("market_data") or {}).get("ltp") or 0.0)
+        okey = blk.get("instrument_key") or ""
+        if ltp > 0 and okey:
+            candidates.append((idx, float(k), ltp, okey))
+
+    if not candidates:
+        return None
+
+    atm_1otm_sweet = [c for c in candidates if c[0] <= 1 and 60.0 <= c[2] <= 220.0]
+    sweet = [c for c in candidates if 60.0 <= c[2] <= 220.0]
+    usable = [c for c in candidates if 50.0 <= c[2] <= 260.0]
+    if atm_1otm_sweet:
+        picked = sorted(atm_1otm_sweet, key=lambda c: (abs(c[2] - 140.0), c[0]))[0]
+    elif sweet:
+        picked = sorted(sweet, key=lambda c: (abs(c[2] - 140.0), c[0]))[0]
+    elif usable:
+        picked = sorted(usable, key=lambda c: (0 if c[0] <= 1 else 1, abs(c[2] - 140.0), c[0]))[0]
+    else:
+        picked = candidates[0]
+
+    max_cap = 1650.0 if index_name == "BANKNIFTY" else 750.0
+    if picked[2] > max_cap:
+        return None
+    return picked
+
+
 def fetch_best_option_contract(index_name: str, meta: dict, spot_price: float, side: str, token: str, now_ist: datetime):
     """
     Fetches live Option Chain (with 0DTE Rule #13 skip, PCR, OI Walls) and selects
-    ATM or 1-OTM contract strictly prioritizing ₹60-₹190 sweet spot (fallback ₹50-₹240).
+    best strike via _pick_best_inst prioritizing the ₹60-₹220 sweet spot.
     """
     encoded = quote(meta["key"], safe="")
     c_res = requests.get(f"https://api.upstox.com/v2/option/contract?instrument_key={encoded}", headers=upstox_headers(token), timeout=10).json()
@@ -553,41 +698,8 @@ def fetch_best_option_contract(index_name: str, meta: dict, spot_price: float, s
     call_wall = max(chain, key=lambda r: int(r.get("call_options", {}).get("market_data", {}).get("oi") or 0)).get("strike_price", 0.0)
     put_wall = max(chain, key=lambda r: int(r.get("put_options", {}).get("market_data", {}).get("oi") or 0)).get("strike_price", 0.0)
 
-    step = meta["step"]
-    atm_k = round(spot_price / step) * step
-    otm_dir = 1 if side == "CE" else -1
-    pref_strikes = [atm_k, atm_k + otm_dir * step, atm_k + 2 * otm_dir * step, atm_k - otm_dir * step]
-
-    by_strike = {float(r.get("strike_price") or 0.0): r for r in chain}
-    opt_key_field = "call_options" if side == "CE" else "put_options"
-    candidates = []
-    for idx, k in enumerate(pref_strikes):
-        row = by_strike.get(float(k))
-        if not row:
-            continue
-        blk = row.get(opt_key_field) or {}
-        ltp = float((blk.get("market_data") or {}).get("ltp") or 0.0)
-        okey = blk.get("instrument_key") or ""
-        if ltp > 0 and okey:
-            candidates.append((idx, float(k), ltp, okey))
-
-    if not candidates:
-        return None
-
-    atm_1otm_sweet = [c for c in candidates if c[0] <= 1 and 60.0 <= c[2] <= 190.0]
-    sweet = [c for c in candidates if 60.0 <= c[2] <= 190.0]
-    usable = [c for c in candidates if 50.0 <= c[2] <= 240.0]
-    if atm_1otm_sweet:
-        picked = sorted(atm_1otm_sweet, key=lambda c: (abs(c[2] - 125.0), c[0]))[0]
-    elif sweet:
-        picked = sorted(sweet, key=lambda c: (abs(c[2] - 125.0), c[0]))[0]
-    elif usable:
-        picked = sorted(usable, key=lambda c: (0 if c[0] <= 1 else 1, abs(c[2] - 125.0), c[0]))[0]
-    else:
-        picked = candidates[0]
-
-    max_cap = 1650.0 if index_name == "BANKNIFTY" else 750.0
-    if picked[2] > max_cap:
+    picked = _pick_best_inst(index_name, meta["step"], spot_price, side, chain)
+    if not picked:
         return None
 
     # Fetch 5m option candles to verify ATM/contract volume surge & 5m breakout high
@@ -720,6 +832,393 @@ def persist_signal_to_supabase(signal: dict):
         logging.warning(f"paper_trades mirror notice ({contract_label}): {e}")
 
 
+# --- LIVE POSITION MILESTONE MONITOR ---
+def _extract_reason_number(text: str, pattern: str) -> float | None:
+    if not text:
+        return None
+    m = re.search(pattern, str(text))
+    if not m:
+        return None
+    try:
+        return float(m.group(1))
+    except (TypeError, ValueError):
+        return None
+
+
+def _safe_update_trade_row(table_name: str, row_id, primary_fields: dict, optional_fields: dict | None = None):
+    if not supabase or row_id is None:
+        return
+    if primary_fields:
+        try:
+            supabase.table(table_name).update(primary_fields).eq("id", row_id).execute()
+        except Exception as e:
+            logging.warning(f"{table_name} update warning (id={row_id}): {e}")
+    if optional_fields:
+        try:
+            supabase.table(table_name).update(optional_fields).eq("id", row_id).execute()
+        except Exception:
+            pass
+
+
+def _build_contract_label_from_mt(mt_row: dict) -> str:
+    sym = str(mt_row.get("symbol") or "").strip()
+    inst = str(mt_row.get("instrument") or "").upper().strip()
+    if inst == "OPT" or mt_row.get("option_type"):
+        exp = str(mt_row.get("expiry_date") or "").strip()
+        strike = mt_row.get("strike")
+        opt_type = str(mt_row.get("option_type") or "").strip()
+        if exp and strike is not None and opt_type:
+            return f"{sym} {exp} {int(float(strike))} {opt_type}"
+    elif inst == "EQ":
+        return f"{sym} EQ"
+    return str(mt_row.get("action") or sym).strip()
+
+
+def _collect_open_trades_for_monitor(today_str: str) -> list[dict]:
+    if not supabase:
+        return []
+    mt_rows = []
+    bq_rows = []
+    try:
+        res_mt = (
+            supabase.table("morning_trades")
+            .select("*")
+            .eq("trade_date", today_str)
+            .eq("status", "OPEN")
+            .execute()
+        )
+        mt_rows = res_mt.data or []
+    except Exception as e:
+        logging.warning(f"morning_trades open fetch warning: {e}")
+
+    try:
+        res_bq = supabase.table("bq_trades").select("*").eq("status", "OPEN").execute()
+        bq_rows = res_bq.data or []
+    except Exception as e:
+        logging.warning(f"bq_trades open fetch warning: {e}")
+
+    matched_bq_ids = set()
+    trades = []
+
+    for mt in mt_rows:
+        label = _build_contract_label_from_mt(mt)
+        base_sym = str(mt.get("symbol") or "").upper().strip()
+        inst = str(mt.get("instrument") or ("OPT" if mt.get("option_type") else "EQ")).upper().strip()
+        matched_bq = None
+        for bq in bq_rows:
+            bq_id = bq.get("id")
+            if bq_id in matched_bq_ids:
+                continue
+            bq_sym = str(bq.get("symbol") or "").strip()
+            if bq_sym == label:
+                matched_bq = bq
+                break
+            if (
+                inst == "OPT"
+                and bq_sym.startswith(base_sym)
+                and bq.get("option_type") == mt.get("option_type")
+                and str(bq.get("expiry_date") or "") == str(mt.get("expiry_date") or "")
+                and bq.get("strike_price") is not None
+                and mt.get("strike") is not None
+                and abs(float(bq.get("strike_price")) - float(mt.get("strike"))) < 0.01
+            ):
+                matched_bq = bq
+                break
+        if matched_bq and matched_bq.get("id") is not None:
+            matched_bq_ids.add(matched_bq["id"])
+
+        reason_str = " | ".join(
+            str(x) for x in (mt.get("reason"), (matched_bq or {}).get("strategy_reason")) if x
+        )
+        entry_px = float(mt.get("entry_price") or (matched_bq or {}).get("entry_price") or 0.0)
+        if entry_px <= 0:
+            continue
+        inst_key = (
+            mt.get("instrument_key")
+            or (matched_bq or {}).get("instrument_key")
+            or (FO_STOCKS.get(base_sym) if inst == "EQ" else "")
+            or ""
+        )
+        qty = int(mt.get("quantity") or (int(mt.get("lots") or 1) * int(mt.get("lot_size") or 1)) or 1)
+        t3_val = mt.get("target_3") or (matched_bq or {}).get("target_3") or _extract_reason_number(
+            reason_str, r"T3:\s*₹?\s*([0-9]+(?:\.[0-9]+)?)"
+        )
+        if t3_val is None and inst == "OPT":
+            t3_val = round(entry_px * 1.55, 1)
+        abv_val = _extract_reason_number(reason_str, r"ABV\s*₹?\s*([0-9]+(?:\.[0-9]+)?)")
+        trigger_px = float(mt.get("trigger_price") or (matched_bq or {}).get("trigger_price") or abv_val or entry_px)
+        trades.append({
+            "state_key": f"mt:{mt.get('id')}" if mt.get("id") is not None else f"{today_str}:{label}",
+            "mt_id": mt.get("id"),
+            "bq_id": (matched_bq or {}).get("id"),
+            "label": label,
+            "base_symbol": base_sym,
+            "instrument": inst,
+            "instrument_key": inst_key,
+            "side": str(mt.get("side") or (matched_bq or {}).get("side") or "BUY").upper(),
+            "entry_price": entry_px,
+            "stop_loss": float(mt.get("stop_loss") or (matched_bq or {}).get("stop_loss") or 0.0),
+            "target_1": float(mt.get("target_1") or (matched_bq or {}).get("target_1") or 0.0),
+            "target_2": float(mt.get("target_2") or (matched_bq or {}).get("target_2") or 0.0),
+            "target_3": float(t3_val) if t3_val is not None else None,
+            "trigger_price": trigger_px,
+            "quantity": qty,
+            "triggered_db": bool(mt.get("triggered") or (matched_bq or {}).get("triggered")),
+            "t1_hit_db": bool(mt.get("t1_hit") or (matched_bq or {}).get("t1_hit")),
+            "t2_hit_db": bool(mt.get("t2_hit") or (matched_bq or {}).get("t2_hit")),
+        })
+
+    for bq in bq_rows:
+        bq_id = bq.get("id")
+        if bq_id in matched_bq_ids:
+            continue
+        label = str(bq.get("symbol") or "").strip()
+        base_sym = label.split()[0].upper() if label else ""
+        inst = "OPT" if (bq.get("option_type") or str(bq.get("segment") or "").startswith("OPT")) else "EQ"
+        entry_px = float(bq.get("entry_price") or 0.0)
+        if entry_px <= 0:
+            continue
+        reason_str = str(bq.get("strategy_reason") or "")
+        t3_val = bq.get("target_3") or _extract_reason_number(reason_str, r"T3:\s*₹?\s*([0-9]+(?:\.[0-9]+)?)")
+        if t3_val is None and inst == "OPT":
+            t3_val = round(entry_px * 1.55, 1)
+        abv_val = _extract_reason_number(reason_str, r"ABV\s*₹?\s*([0-9]+(?:\.[0-9]+)?)")
+        trigger_px = float(bq.get("trigger_price") or abv_val or entry_px)
+        default_lot = INDICES.get(base_sym, {}).get("lot", 1) if inst == "OPT" else 1
+        trades.append({
+            "state_key": f"bq:{bq_id}" if bq_id is not None else f"{today_str}:{label}",
+            "mt_id": None,
+            "bq_id": bq_id,
+            "label": label,
+            "base_symbol": base_sym,
+            "instrument": inst,
+            "instrument_key": str(bq.get("instrument_key") or (FO_STOCKS.get(base_sym) if inst == "EQ" else "") or ""),
+            "side": str(bq.get("side") or "BUY").upper(),
+            "entry_price": entry_px,
+            "stop_loss": float(bq.get("stop_loss") or 0.0),
+            "target_1": float(bq.get("target_1") or 0.0),
+            "target_2": float(bq.get("target_2") or 0.0),
+            "target_3": float(t3_val) if t3_val is not None else None,
+            "trigger_price": trigger_px,
+            "quantity": int(bq.get("quantity") or default_lot),
+            "triggered_db": bool(bq.get("triggered")),
+            "t1_hit_db": bool(bq.get("t1_hit")),
+            "t2_hit_db": bool(bq.get("t2_hit")),
+        })
+
+    return trades
+
+
+async def monitor_open_trades_and_notify(bot, chat_id: int, now_ist: datetime | None = None):
+    """
+    Checks all OPEN trades every 60s during market hours against live LTP / 1m candle H/L:
+    - Respects ABV trigger rules for Option trades.
+    - T1 Hit: trails stop_loss to entry_price (Rule #31) and alerts.
+    - T2 Hit: sends momentum milestone alert.
+    - T3 Hit: closes as TARGET_3 with realized P&L.
+    - Breakeven SL Hit (after T1): closes as BREAKEVEN_EXIT.
+    - Stop-Loss Hit (before T1): closes as STOP_LOSS with realized P&L.
+    """
+    if not supabase or not chat_id:
+        return
+    cfg = get_config()
+    token = resolve_active_token(cfg)
+    if not token:
+        return
+
+    now_ist = now_ist or datetime.now(IST)
+    today_str = now_ist.strftime("%Y-%m-%d")
+    open_trades = _collect_open_trades_for_monitor(today_str)
+    if not open_trades:
+        return
+
+    quote_cache: dict[str, dict | None] = {}
+    for tr in open_trades:
+        ikey = tr.get("instrument_key") or ""
+        if not ikey:
+            continue
+        if ikey not in quote_cache:
+            quote_cache[ikey] = fetch_live_quote_and_1m_hl(ikey, token)
+        q = quote_cache[ikey]
+        if not q:
+            continue
+
+        ltp = float(q["ltp"])
+        high = float(q["high"])
+        low = float(q["low"])
+        entry = float(tr["entry_price"])
+        current_sl = float(tr["stop_loss"])
+        t1 = float(tr["target_1"])
+        t2 = float(tr["target_2"])
+        t3 = float(tr["target_3"]) if tr["target_3"] is not None else 0.0
+        qty = int(tr["quantity"] or 1)
+        is_buy = (tr["side"] != "SELL")
+        label = tr["label"]
+        skey = tr["state_key"]
+
+        t1_inferred = entry > 0 and current_sl > 0 and abs(current_sl - entry) < 0.01
+        state = _TRADE_MONITOR_STATE.setdefault(
+            skey,
+            {
+                "triggered": bool(tr["triggered_db"] or tr["t1_hit_db"] or tr["t2_hit_db"] or t1_inferred or tr["instrument"] == "EQ"),
+                "t1_hit": bool(tr["t1_hit_db"] or t1_inferred),
+                "t2_hit": bool(tr["t2_hit_db"]),
+                "closed": False,
+                "stop_loss": current_sl,
+            },
+        )
+        if state.get("closed"):
+            continue
+
+        if tr["t1_hit_db"] or t1_inferred:
+            state["t1_hit"] = True
+            state["triggered"] = True
+        if tr["t2_hit_db"]:
+            state["t2_hit"] = True
+            state["triggered"] = True
+
+        # Respect ABV trigger rule for OPT trades before alerting SL/targets
+        if not state["triggered"]:
+            trig_px = float(tr["trigger_price"] or entry)
+            crossed = (high >= trig_px) if is_buy else (low <= trig_px)
+            if not crossed:
+                continue
+            state["triggered"] = True
+            _safe_update_trade_row("morning_trades", tr["mt_id"], {}, {"triggered": True})
+            _safe_update_trade_row("bq_trades", tr["bq_id"], {}, {"triggered": True})
+
+        effective_sl = float(entry if state["t1_hit"] else (state["stop_loss"] or current_sl))
+        t1_hit_prior = bool(state["t1_hit"])
+        t1_reached = (t1 > 0) and ((high >= t1) if is_buy else (low <= t1))
+        t2_reached = (t2 > 0) and ((high >= t2) if is_buy else (low <= t2))
+        t3_reached = (t3 > 0) and ((high >= t3) if is_buy else (low <= t3))
+        sl_reached = (effective_sl > 0) and ((low <= effective_sl) if is_buy else (high >= effective_sl))
+
+        # 1. Before T1: check Stop-Loss first unless LTP itself already cleared T1 on the same bar
+        ltp_cleared_t1 = (ltp >= t1) if is_buy else (ltp <= t1)
+        if not t1_hit_prior and sl_reached and not (t1_reached and ltp_cleared_t1):
+            exit_px = round((min(ltp, effective_sl) if is_buy else max(ltp, effective_sl)), 2)
+            pnl = round(((exit_px - entry) if is_buy else (entry - exit_px)) * qty, 2)
+            pct_move = round((((exit_px - entry) if is_buy else (entry - exit_px)) / entry) * 100)
+            loss_abs = abs(pnl)
+            closed_ts = now_ist.isoformat()
+            _safe_update_trade_row(
+                "morning_trades",
+                tr["mt_id"],
+                {"status": "STOP_LOSS", "outcome": "LOSS", "pnl": pnl},
+                {"exit_price": exit_px, "closed_at": closed_ts},
+            )
+            _safe_update_trade_row(
+                "bq_trades",
+                tr["bq_id"],
+                {"status": "STOP_LOSS"},
+                {"exit_price": exit_px, "closed_at": closed_ts},
+            )
+            state["closed"] = True
+            await bot.send_message(
+                chat_id,
+                f"🛑⚠️ *STOP-LOSS HIT:* `{label}`\n"
+                f"• Entry: ₹{entry} | Exit: *₹{exit_px}* ({pct_move:+d}%)\n"
+                f"• Realized P&L: *-₹{loss_abs:,.2f}*",
+                parse_mode="Markdown",
+            )
+            continue
+
+        # 2. T1 Hit -> Rule #31 breakeven trail (stop_loss = entry_price)
+        t1_just_hit = False
+        if not state["t1_hit"] and t1_reached:
+            t1_px = round((max(ltp, t1) if is_buy else min(ltp, t1)), 2)
+            pct_move = round((((t1_px - entry) if is_buy else (entry - t1_px)) / entry) * 100)
+            state["t1_hit"] = True
+            state["stop_loss"] = entry
+            effective_sl = entry
+            t1_just_hit = True
+            _safe_update_trade_row(
+                "morning_trades",
+                tr["mt_id"],
+                {"stop_loss": entry},
+                {"t1_hit": True},
+            )
+            _safe_update_trade_row(
+                "bq_trades",
+                tr["bq_id"],
+                {"stop_loss": entry},
+                {"t1_hit": True},
+            )
+            await bot.send_message(
+                chat_id,
+                f"✅🎯 *T1 HIT:* `{label}` @ *₹{t1_px}* ({pct_move:+d}%)\n"
+                f"🛡️ SL automatically trailed to Entry Cost (*₹{entry}*) — *Risk-Free Trade!* 🔒",
+                parse_mode="Markdown",
+            )
+
+        # 3. T2 Hit
+        if state["t1_hit"] and not state["t2_hit"] and t2_reached:
+            t2_px = round((max(ltp, t2) if is_buy else min(ltp, t2)), 2)
+            pct_move = round((((t2_px - entry) if is_buy else (entry - t2_px)) / entry) * 100)
+            state["t2_hit"] = True
+            _safe_update_trade_row("morning_trades", tr["mt_id"], {}, {"t2_hit": True})
+            _safe_update_trade_row("bq_trades", tr["bq_id"], {}, {"t2_hit": True})
+            await bot.send_message(
+                chat_id,
+                f"🔥🚀 *TARGET 2 ACHIEVED:* `{label}`!\n"
+                f"• Entry: ₹{entry} | LTP: *₹{t2_px}* ({pct_move:+d}%) 🔥💰",
+                parse_mode="Markdown",
+            )
+
+        # 4. T3 Jackpot Hit -> Close trade as TARGET_3
+        if state["t1_hit"] and t3_reached:
+            t3_px = round((max(ltp, t3) if is_buy else min(ltp, t3)), 2)
+            pct_move = round((((t3_px - entry) if is_buy else (entry - t3_px)) / entry) * 100)
+            pnl = round(((t3_px - entry) if is_buy else (entry - t3_px)) * qty, 2)
+            closed_ts = now_ist.isoformat()
+            _safe_update_trade_row(
+                "morning_trades",
+                tr["mt_id"],
+                {"status": "TARGET_3", "outcome": "WIN", "pnl": pnl},
+                {"exit_price": t3_px, "closed_at": closed_ts},
+            )
+            _safe_update_trade_row(
+                "bq_trades",
+                tr["bq_id"],
+                {"status": "TARGET_3"},
+                {"exit_price": t3_px, "closed_at": closed_ts},
+            )
+            state["closed"] = True
+            await bot.send_message(
+                chat_id,
+                f"🏆💎 *TARGET 3 JACKPOT HIT:* `{label}`!\n"
+                f"• Entry: ₹{entry} | Exit: *₹{t3_px}* ({pct_move:+d}%)\n"
+                f"• Net Profit: *+₹{pnl:,.2f}* 🚀🎉",
+                parse_mode="Markdown",
+            )
+            continue
+
+        # 5. Breakeven SL Hit (after T1) -> Close trade as BREAKEVEN_EXIT
+        be_ltp_breached = (ltp <= effective_sl) if is_buy else (ltp >= effective_sl)
+        if state["t1_hit"] and sl_reached and (not t1_just_hit or be_ltp_breached):
+            closed_ts = now_ist.isoformat()
+            _safe_update_trade_row(
+                "morning_trades",
+                tr["mt_id"],
+                {"status": "BREAKEVEN_EXIT", "outcome": "BREAKEVEN", "pnl": 0.0},
+                {"exit_price": entry, "closed_at": closed_ts},
+            )
+            _safe_update_trade_row(
+                "bq_trades",
+                tr["bq_id"],
+                {"status": "BREAKEVEN_EXIT"},
+                {"exit_price": entry, "closed_at": closed_ts},
+            )
+            state["closed"] = True
+            await bot.send_message(
+                chat_id,
+                f"🛡️⚖️ *BREAKEVEN SL HIT:* `{label}`\n"
+                f"• Closed safely at Entry Cost (*₹{entry}*) — Zero Loss! ✅",
+                parse_mode="Markdown",
+            )
+
+
 # --- SCANNER LOGIC ---
 async def run_market_scan(bot, chat_id: int, manual: bool = False):
     cfg = get_config()
@@ -779,8 +1278,12 @@ async def run_market_scan(bot, chat_id: int, manual: bool = False):
             if not opt or opt["premium"] <= 0:
                 continue
 
-            # Dual-mode trigger: 15m ADX >= 18 OR 5m INDEX_SCALP (5m EMA9/20 + 5m ADX >= 16 or opt vol >= 1.2x)
-            scalp_ok = bool(m["ema9_ok"] and (m["adx_5m"] >= 16.0 or opt["opt_vol_spike"] >= 1.2))
+            # Dual-mode trigger: 15m ADX >= 18 OR 5m INDEX_SCALP (with 0.05% VWAP buffer + fast-momentum override)
+            scalp_ok = bool(
+                m["ema9_ok"]
+                and (m["adx_5m"] >= 16.0 or opt["opt_vol_spike"] >= 1.2)
+                and passes_index_scalp_vwap_gate(m, opt["opt_vol_spike"])
+            )
             if m["adx_15m"] < 18.0 and not scalp_ok:
                 continue
             mode_label = "5m INDEX_SCALP" if m["adx_15m"] < 18.0 else "15m TREND_ORB"
@@ -955,11 +1458,12 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     update_config({"chat_id": chat_id, "telegram_chat_id": chat_id})
     await update.message.reply_text(
         "🚀 *Bharat Quant 24/7 Cloud Bot Active!*\n\n"
-        "• `/login` — 1-Tap Phone Login (No Copy-Paste)\n"
-        "• `/scan` — Live Nifty, BankNifty, Sensex 5m Scalp & EQ Scan\n"
-        "• `/positions` — Active Option & F&O Trades\n"
-        "• `/brain` — Check Synced Walk-Forward Params & AI Rules\n"
-        "• `/pause` / `/resume` — Toggle Auto Scanner Alerts",
+        "1️⃣ `/login` — 🔐 1-Tap Upstox login & refresh daily token\n"
+        "2️⃣ `/scan` — 🔍 Run live NIFTY, SENSEX, BANKNIFTY & F&O scan\n"
+        "3️⃣ `/positions` — 📊 View active open trades & trailed SL\n"
+        "4️⃣ `/pnl` — 💰 View today's realized P&L & win rate\n"
+        "5️⃣ `/brain` — 🧠 Check synced AI rules & validated symbols\n"
+        "6️⃣ `/pause` / `/resume` — ⏸️▶️ Toggle automated 5m market scanner",
         parse_mode="Markdown",
         reply_markup=build_login_keyboard() if UPSTOX_API_KEY else None,
     )
@@ -970,7 +1474,7 @@ async def cmd_login(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("⚠️ `UPSTOX_API_KEY` Render Environment mein set nahi hai.", parse_mode="Markdown")
         return
     await update.message.reply_text(
-        "👇 *Neeche button par tap karke Upstox PIN dalein — token auto-save ho jayega:*",
+        "🔐 *1-Tap Upstox Login*\n👇 Neeche button par tap karke Upstox PIN dalein — daily token auto-save ho jayega:",
         parse_mode="Markdown",
         reply_markup=build_login_keyboard(),
     )
@@ -985,7 +1489,7 @@ async def cmd_token(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_scan(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("🔍 Scanning NIFTY (Tue), SENSEX (Thu), BANKNIFTY 5m Scalps & F&O Stocks...")
+    await update.message.reply_text("🔍 Scanning *NIFTY*, *SENSEX*, *BANKNIFTY* (5m Scalp / 15m ORB) & F&O Stocks...", parse_mode="Markdown")
     await run_market_scan(context.bot, update.effective_chat.id, manual=True)
 
 
@@ -993,16 +1497,67 @@ async def cmd_positions(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not supabase:
         await update.message.reply_text("⚠️ Supabase configured nahi hai.")
         return
-    res = supabase.table("bq_trades").select("*").eq("status", "OPEN").execute()
-    if not res.data:
-        await update.message.reply_text("📭 Abhi koi OPEN position nahi hai.")
+    today_str = datetime.now(IST).strftime("%Y-%m-%d")
+    open_trades = _collect_open_trades_for_monitor(today_str)
+    if not open_trades:
+        await update.message.reply_text("📭 Abhi koi *OPEN* position nahi hai.", parse_mode="Markdown")
         return
-    lines = ["📊 *OPEN POSITIONS:*"]
-    for t in res.data:
-        sl_v = t.get("stop_loss") or t.get("sl_price")
-        t1_v = t.get("target_1") or t.get("t1_price")
-        lines.append(f"• `{t['symbol']}` | Entry: ₹{t['entry_price']} | SL: ₹{sl_v} | T1: ₹{t1_v}")
+    lines = ["📊 *ACTIVE OPEN POSITIONS:*"]
+    for t in open_trades:
+        entry = t["entry_price"]
+        sl_v = t["stop_loss"]
+        t1_v = t["target_1"]
+        t2_v = t["target_2"]
+        trailed = entry > 0 and sl_v > 0 and abs(sl_v - entry) < 0.01
+        sl_tag = "🛡️ *Risk-Free (Trailed to Cost)*" if trailed else f"🛑 SL: ₹{sl_v}"
+        lines.append(
+            f"• `{t['label']}` ({t['side']} | Qty: {t['quantity']})\n"
+            f"  Entry: ₹{entry} | {sl_tag} | 🎯 T1: ₹{t1_v} | T2: ₹{t2_v}"
+        )
     await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
+
+
+async def cmd_pnl(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not supabase:
+        await update.message.reply_text("⚠️ Supabase configured nahi hai.")
+        return
+    today_str = datetime.now(IST).strftime("%Y-%m-%d")
+    rows = []
+    try:
+        res = supabase.table("morning_trades").select("*").eq("trade_date", today_str).execute()
+        rows = res.data or []
+    except Exception as e:
+        logging.warning(f"cmd_pnl fetch warning: {e}")
+
+    closed = [r for r in rows if str(r.get("status") or "").upper() != "OPEN"]
+    open_cnt = sum(1 for r in rows if str(r.get("status") or "").upper() == "OPEN")
+    wins = sum(
+        1
+        for r in closed
+        if float(r.get("pnl") or 0.0) > 0
+        or str(r.get("outcome") or "").upper() == "WIN"
+        or str(r.get("status") or "").upper() == "TARGET_3"
+    )
+    losses = sum(
+        1
+        for r in closed
+        if float(r.get("pnl") or 0.0) < 0
+        or str(r.get("outcome") or "").upper() == "LOSS"
+        or str(r.get("status") or "").upper() == "STOP_LOSS"
+    )
+    breakevens = max(0, len(closed) - wins - losses)
+    realized_pnl = round(sum(float(r.get("pnl") or 0.0) for r in closed), 2)
+    win_rate = round((wins / len(closed)) * 100.0, 1) if closed else 0.0
+    pnl_emoji = "🟢📈" if realized_pnl > 0 else ("🔴📉" if realized_pnl < 0 else "⚖️")
+    pnl_str = f"+₹{realized_pnl:,.2f}" if realized_pnl >= 0 else f"-₹{abs(realized_pnl):,.2f}"
+
+    await update.message.reply_text(
+        f"💰 *TODAY'S REALIZED P&L ({today_str})*\n"
+        f"• {pnl_emoji} *Net Realized P&L:* *{pnl_str}*\n"
+        f"• 🎯 *Win Rate:* *{win_rate}%* ({wins}W / {losses}L / {breakevens} BE)\n"
+        f"• ✅ *Closed Trades:* `{len(closed)}` | 📊 *Open Trades:* `{open_cnt}`",
+        parse_mode="Markdown",
+    )
 
 
 async def cmd_brain(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1010,9 +1565,9 @@ async def cmd_brain(update: Update, context: ContextTypes.DEFAULT_TYPE):
     rules_count = get_active_rules_count()
     await update.message.reply_text(
         f"🧠 *Bharat Quant Cloud Brain Status*\n"
-        f"• Walk-Forward Symbols Synced: `{len(params_map)}`\n"
-        f"• Active Learned AI Rules: `{rules_count}/20`\n"
-        f"• Index Modes: `NIFTY (Tue) + SENSEX (Thu) + BANKNIFTY` (`5m INDEX_SCALP` + `15m TREND`)",
+        f"• ✅ Walk-Forward Symbols Synced: `{len(params_map)}`\n"
+        f"• 🤖 Active Learned AI Rules: `{rules_count}/20`\n"
+        f"• ⚡ Index Modes: `NIFTY (Tue) + SENSEX (Thu) + BANKNIFTY` (`5m INDEX_SCALP` + `15m TREND`)",
         parse_mode="Markdown",
     )
 
@@ -1031,11 +1586,13 @@ async def cmd_resume(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def scheduler_loop(app: Application):
     last_reminder_date = None
     last_scan_minute = -1
+    last_monitor_ts = 0.0
     while True:
         try:
             now = datetime.now(IST)
             cfg = get_config()
             chat_id = cfg.get("chat_id") or cfg.get("telegram_chat_id")
+            mins = now.hour * 60 + now.minute
 
             # 9:00 AM IST 1-Tap Login Reminder
             if chat_id and now.weekday() < 5 and now.hour == 9 and now.minute == 0 and last_reminder_date != now.date():
@@ -1047,9 +1604,15 @@ async def scheduler_loop(app: Application):
                     reply_markup=build_login_keyboard() if UPSTOX_API_KEY else None,
                 )
 
+            # Live Position Milestone Monitor every 60s during market hours (09:15 - 15:30 IST)
+            if chat_id and now.weekday() < 5 and (555 <= mins <= 930):
+                mono_now = time.monotonic()
+                if (mono_now - last_monitor_ts) >= 60.0:
+                    last_monitor_ts = mono_now
+                    await monitor_open_trades_and_notify(app.bot, chat_id, now_ist=now)
+
             # Every 5 minutes between 9:20 AM and 3:10 PM IST (when not paused)
             if chat_id and not cfg.get("is_paused") and now.weekday() < 5:
-                mins = now.hour * 60 + now.minute
                 if 560 <= mins <= 910 and now.minute % 5 == 0 and now.minute != last_scan_minute:
                     last_scan_minute = now.minute
                     await run_market_scan(app.bot, chat_id, manual=False)
@@ -1059,6 +1622,10 @@ async def scheduler_loop(app: Application):
 
 
 async def post_init(app: Application):
+    try:
+        await app.bot.set_my_commands(BOT_COMMANDS)
+    except Exception as e:
+        logging.warning(f"set_my_commands warning: {e}")
     asyncio.create_task(scheduler_loop(app))
 
 
@@ -1072,6 +1639,7 @@ def main():
     app.add_handler(CommandHandler("token", cmd_token))
     app.add_handler(CommandHandler("scan", cmd_scan))
     app.add_handler(CommandHandler("positions", cmd_positions))
+    app.add_handler(CommandHandler("pnl", cmd_pnl))
     app.add_handler(CommandHandler("brain", cmd_brain))
     app.add_handler(CommandHandler("pause", cmd_pause))
     app.add_handler(CommandHandler("resume", cmd_resume))
