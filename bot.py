@@ -730,6 +730,8 @@ async def run_market_scan(bot, chat_id: int, manual: bool = False):
         return
 
     now_ist = datetime.now(IST)
+    mins_now = now_ist.hour * 60 + now_ist.minute
+    is_live_market_hours = (now_ist.weekday() < 5) and (555 <= mins_now <= 930)  # 09:15 AM - 03:30 PM IST
     today_str = now_ist.strftime("%Y-%m-%d")
     params_map = get_optimized_params_map()
     vix = fetch_india_vix(token)
@@ -830,7 +832,9 @@ async def run_market_scan(bot, chat_id: int, manual: bool = False):
                 "confidence": 88 if mode_label == "15m TREND_ORB" else 84,
                 "strategy_reason": f"{mode_label} | ABV ₹{abv} | PCR {opt['pcr']} | 5m ADX {m['adx_5m']} | OptVol {opt['opt_vol_spike']}x",
             }
-            persist_signal_to_supabase(signal_data)
+            if is_live_market_hours:
+                persist_signal_to_supabase(signal_data)
+            preview_tag = "" if is_live_market_hours else "\n⚠️ _Market Closed: Preview only (Not logged to Journal)_"
 
             msg = (
                 f"🔥 *BHARAT QUANT OPTION SIGNAL ({mode_label})*\n"
@@ -841,7 +845,7 @@ async def run_market_scan(bot, chat_id: int, manual: bool = False):
                 f"• *Stop-Loss:* ₹{sl} (-{int(sl_pct * 100)}%)\n"
                 f"• *Targets:* T1 ₹{t1} (+18% ⏩ Trail SL to Cost) | T2 ₹{t2} (+32%) | T3 ₹{t3} (+55%)\n"
                 f"• *PCR:* {opt['pcr']} | *VIX:* {vix} | *AI Rules:* {rules_count}\n"
-                f"• *Time:* {now_ist.strftime('%I:%M %p IST')}"
+                f"• *Time:* {now_ist.strftime('%I:%M %p IST')}{preview_tag}"
             )
             await bot.send_message(chat_id, msg, parse_mode="Markdown")
             signals_sent += 1
@@ -911,7 +915,9 @@ async def run_market_scan(bot, chat_id: int, manual: bool = False):
                 "confidence": 82,
                 "strategy_reason": f"15m ADX {m['adx_15m']} | Vol {m['vol_spike']}x | RSI {m['rsi_15m']}",
             }
-            persist_signal_to_supabase(signal_data)
+            if is_live_market_hours:
+                persist_signal_to_supabase(signal_data)
+            preview_tag = "" if is_live_market_hours else "\n⚠️ _Market Closed: Preview only (Not logged to Journal)_"
 
             msg = (
                 f"📈 *BHARAT QUANT CASH EQ SIGNAL*\n"
@@ -920,7 +926,7 @@ async def run_market_scan(bot, chat_id: int, manual: bool = False):
                 f"• *Stop-Loss:* ₹{sl} (Min 1.0% Breathable SL)\n"
                 f"• *Target 1:* ₹{t1} | *Target 2:* ₹{t2}\n"
                 f"• *ADX:* {m['adx_15m']} | *Vol:* {m['vol_spike']}x | *RSI:* {m['rsi_15m']}\n"
-                f"• *Time:* {now_ist.strftime('%I:%M %p IST')}"
+                f"• *Time:* {now_ist.strftime('%I:%M %p IST')}{preview_tag}"
             )
             await bot.send_message(chat_id, msg, parse_mode="Markdown")
             signals_sent += 1
