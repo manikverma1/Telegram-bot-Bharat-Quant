@@ -483,6 +483,19 @@ class TestBharatQuantBot(unittest.TestCase):
             self.assertIn("+₹900.00", app_msg)
             self.assertIn("MARUTI", app_msg)
             self.assertNotIn("SBIN", app_msg)
+
+            # After midnight (next calendar day with zero trades), auto-fallback to latest session date
+            after_midnight_ctx = types.SimpleNamespace(args=[])
+            resolved_d, is_fb = bot._resolve_target_pnl_date(
+                after_midnight_ctx.args, datetime(2026, 12, 31, 0, 48, tzinfo=IST), [today, "2026-12-09"]
+            )
+            self.assertEqual(resolved_d, today)
+            self.assertTrue(is_fb)
+            explicit_d, is_fb2 = bot._resolve_target_pnl_date(
+                ["2026-12-09"], datetime(2026, 12, 31, 0, 48, tzinfo=IST), [today, "2026-12-09"]
+            )
+            self.assertEqual(explicit_d, "2026-12-09")
+            self.assertFalse(is_fb2)
         finally:
             bot.supabase = orig_sp
             bot._TRADE_MONITOR_STATE.clear()

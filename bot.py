@@ -1642,20 +1642,79 @@ def _fmt_inr_pnl(val: float) -> str:
     return f"+₹{val:,.2f}" if val >= 0 else f"-₹{abs(val):,.2f}"
 
 
-def _build_pnl_keyboard(active_view: str = "bot"):
+def _build_pnl_keyboard(active_view: str = "bot", target_date: str = "", avail_dates: list[str] | None = None):
     views = [
         ("bot", "🤖 Bot P&L"),
         ("app", "🖥️ App P&L"),
         ("all", "💰 Combined"),
     ]
-    buttons = [
+    view_row = [
         InlineKeyboardButton(
             f"• {lbl} •" if key == active_view else lbl,
-            callback_data=f"pnl_view:{key}",
+            callback_data=f"pnl_view:{key}:{target_date}",
         )
         for key, lbl in views
     ]
-    return InlineKeyboardMarkup([buttons])
+    rows = [view_row]
+    dates = list(avail_dates or ([] if not target_date else [target_date]))
+    if target_date and target_date not in dates:
+        dates = sorted(set(dates + [target_date]), reverse=True)
+    if target_date and dates:
+        idx = dates.index(target_date)
+        date_row = []
+        if idx + 1 < len(dates):
+            prev_d = dates[idx + 1]
+            date_row.append(InlineKeyboardButton(f"◀️ {prev_d[5:]}", callback_data=f"pnl_view:{active_view}:{prev_d}"))
+        date_row.append(InlineKeyboardButton(f"📅 {target_date}", callback_data=f"pnl_view:{active_view}:{target_date}"))
+        if idx - 1 >= 0:
+            next_d = dates[idx - 1]
+            date_row.append(InlineKeyboardButton(f"{next_d[5:]} ▶️", callback_data=f"pnl_view:{active_view}:{next_d}"))
+        rows.append(date_row)
+    return InlineKeyboardMarkup(rows)
+
+
+def _get_available_pnl_dates(limit: int = 12) -> list[str]:
+    dates_set: set[str] = set()
+    try:
+        res_mt = supabase.table("morning_trades").select("trade_date").order("id", desc=True).limit(120).execute()
+        for r in (res_mt.data or []):
+            td = str(r.get("trade_date") or "").strip()[:10]
+            if td:
+                dates_set.add(td)
+    except Exception:
+        pass
+    try:
+        res_bq = supabase.table("bq_trades").select("created_at").order("id", desc=True).limit(120).execute()
+        for r in (res_bq.data or []):
+            bd = _bq_created_date_ist(r)
+            if bd:
+                dates_set.add(bd)
+    except Exception:
+        pass
+    return sorted(dates_set, reverse=True)[:limit]
+
+
+def _resolve_target_pnl_date(args, now_ist: datetime, avail_dates: list[str]) -> tuple[str, bool]:
+    today_str = now_ist.strftime("%Y-%m-%d")
+    raw_args = args if isinstance(args, (list, tuple)) else []
+    if raw_args:
+        arg0 = str(raw_args[0]).strip().lower()
+        if arg0 in ("yesterday", "kal"):
+            return (now_ist - timedelta(days=1)).strftime("%Y-%m-%d"), False
+        if arg0 in ("today", "aaj"):
+            return today_str, False
+        m_iso = re.match(r"^(\d{4})-(\d{2})-(\d{2})$", arg0)
+        if m_iso:
+            return arg0, False
+        m_dmy = re.match(r"^(\d{2})[-/](\d{2})[-/](\d{4})$", arg0)
+        if m_dmy:
+            return f"{m_dmy.group(3)}-{m_dmy.group(2)}-{m_dmy.group(1)}", False
+
+    if today_str in avail_dates:
+        return today_str, False
+    if avail_dates:
+        return avail_dates[0], True
+    return today_str, False
 
 
 def _fetch_split_pnl_data(today_str: str) -> dict:
@@ -1691,11 +1750,12 @@ def _fetch_split_pnl_data(today_str: str) -> dict:
     }
 
 
-def _render_pnl_view(view: str, today_str: str, split: dict) -> str:
+def _render_pnl_view(view: str, target_date: str, split: dict, is_latest_fallback: bool = False) -> str:
     void_statuses = {"TEST_VOID", "DUPLICATE_VOID", "INVALID_GLITCH"}
     bot_rows = split["bot_rows"]
     app_rows = split["app_rows"]
     all_rows = split["all_rows"]
+    date_tag = f"{target_date} • Latest Session" if is_latest_fallback else target_date
 
     def _trade_lines(rows: list[dict]) -> list[str]:
         out = []
@@ -1714,7 +1774,7 @@ def _render_pnl_view(view: str, today_str: str, split: dict) -> str:
         st = _calc_pnl_stats(app_rows)
         all_st = _calc_pnl_stats(all_rows)
         lines = [
-            f"🖥️ *BHARAT QUANT APP P&L ({today_str})*",
+            f"🖥️ *BHARAT QUANT APP P&L ({date_tag})*",
             f"• {'🟢📈' if st['pnl'] >= 0 else '🔴📉'} *App Net P&L:* *{_fmt_inr_pnl(st['pnl'])}*",
             f"• 🎯 *Win Rate:* *{st['win_rate']}%* ({st['wins']}W / {st['losses']}L / {st['be']} BE)",
             f"• ✅ *Closed:* `{st['closed_cnt']}` | 📊 *Open:* `{st['open_cnt']}`",
@@ -1724,7 +1784,7 @@ def _render_pnl_view(view: str, today_str: str, split: dict) -> str:
             lines.append("\n*App Trades:*")
             lines.extend(t_lines[:15])
         else:
-            lines.append("\n📭 Aaj Bharat Quant App se koi trade log nahi hua.")
+            lines.append(f"\n📭 `{target_date}` ko Bharat Quant App se koi trade log nahi hua.")
         lines.append(f"\n💰 *Combined (Bot + App):* *{_fmt_inr_pnl(all_st['pnl'])}*")
         return "\n".join(lines)
 
@@ -1733,7 +1793,7 @@ def _render_pnl_view(view: str, today_str: str, split: dict) -> str:
         app_st = _calc_pnl_stats(app_rows)
         all_st = _calc_pnl_stats(all_rows)
         return "\n".join([
-            f"💰 *COMBINED PORTFOLIO P&L ({today_str})*",
+            f"💰 *COMBINED PORTFOLIO P&L ({date_tag})*",
             f"• {'🟢📈' if all_st['pnl'] >= 0 else '🔴📉'} *Total Net P&L:* *{_fmt_inr_pnl(all_st['pnl'])}*",
             f"• 🎯 *Overall Win Rate:* *{all_st['win_rate']}%* ({all_st['wins']}W / {all_st['losses']}L / {all_st['be']} BE)",
             f"• ✅ *Closed:* `{all_st['closed_cnt']}` | 📊 *Open:* `{all_st['open_cnt']}`",
@@ -1745,7 +1805,7 @@ def _render_pnl_view(view: str, today_str: str, split: dict) -> str:
     # Default: "bot" — strictly Telegram Bot's own trades
     st = _calc_pnl_stats(bot_rows)
     lines = [
-        f"🤖 *TELEGRAM BOT P&L ({today_str})*",
+        f"🤖 *TELEGRAM BOT P&L ({date_tag})*",
         f"• {'🟢📈' if st['pnl'] >= 0 else '🔴📉'} *Bot Net P&L:* *{_fmt_inr_pnl(st['pnl'])}*",
         f"• 🎯 *Win Rate:* *{st['win_rate']}%* ({st['wins']}W / {st['losses']}L / {st['be']} BE)",
         f"• ✅ *Closed:* `{st['closed_cnt']}` | 📊 *Open:* `{st['open_cnt']}`",
@@ -1755,7 +1815,7 @@ def _render_pnl_view(view: str, today_str: str, split: dict) -> str:
         lines.append("\n*Bot Trades:*")
         lines.extend(t_lines[:15])
     else:
-        lines.append("\n📭 Aaj Telegram Bot ne koi trade generate nahi kiya.")
+        lines.append(f"\n📭 `{target_date}` ko Telegram Bot ne koi trade generate nahi kiya.")
     return "\n".join(lines)
 
 
@@ -1765,12 +1825,13 @@ async def cmd_pnl(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     now_ist = datetime.now(IST)
     reconcile_bq_and_eod_trades(now_ist=now_ist, squareoff_eod=False)
-    today_str = now_ist.strftime("%Y-%m-%d")
-    split = _fetch_split_pnl_data(today_str)
+    avail_dates = _get_available_pnl_dates()
+    target_date, is_latest = _resolve_target_pnl_date(getattr(context, "args", None), now_ist, avail_dates)
+    split = _fetch_split_pnl_data(target_date)
     await update.message.reply_text(
-        _render_pnl_view("bot", today_str, split),
+        _render_pnl_view("bot", target_date, split, is_latest_fallback=is_latest),
         parse_mode="Markdown",
-        reply_markup=_build_pnl_keyboard("bot"),
+        reply_markup=_build_pnl_keyboard("bot", target_date, avail_dates),
     )
 
 
@@ -1780,12 +1841,13 @@ async def cmd_app_pnl(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     now_ist = datetime.now(IST)
     reconcile_bq_and_eod_trades(now_ist=now_ist, squareoff_eod=False)
-    today_str = now_ist.strftime("%Y-%m-%d")
-    split = _fetch_split_pnl_data(today_str)
+    avail_dates = _get_available_pnl_dates()
+    target_date, is_latest = _resolve_target_pnl_date(getattr(context, "args", None), now_ist, avail_dates)
+    split = _fetch_split_pnl_data(target_date)
     await update.message.reply_text(
-        _render_pnl_view("app", today_str, split),
+        _render_pnl_view("app", target_date, split, is_latest_fallback=is_latest),
         parse_mode="Markdown",
-        reply_markup=_build_pnl_keyboard("app"),
+        reply_markup=_build_pnl_keyboard("app", target_date, avail_dates),
     )
 
 
@@ -1797,16 +1859,23 @@ async def cb_pnl_switch(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not supabase:
         await query.edit_message_text("⚠️ Supabase configured nahi hai.")
         return
-    view = str(query.data or "pnl_view:bot").split(":", 1)[-1]
+    parts = str(query.data or "pnl_view:bot").split(":")
+    view = parts[1] if len(parts) > 1 else "bot"
     if view not in ("bot", "app", "all"):
         view = "bot"
     now_ist = datetime.now(IST)
-    today_str = now_ist.strftime("%Y-%m-%d")
-    split = _fetch_split_pnl_data(today_str)
+    avail_dates = _get_available_pnl_dates()
+    req_date = parts[2].strip() if len(parts) > 2 and parts[2].strip() else ""
+    if req_date:
+        target_date = req_date
+        is_latest = False
+    else:
+        target_date, is_latest = _resolve_target_pnl_date(None, now_ist, avail_dates)
+    split = _fetch_split_pnl_data(target_date)
     await query.edit_message_text(
-        _render_pnl_view(view, today_str, split),
+        _render_pnl_view(view, target_date, split, is_latest_fallback=is_latest),
         parse_mode="Markdown",
-        reply_markup=_build_pnl_keyboard(view),
+        reply_markup=_build_pnl_keyboard(view, target_date, avail_dates),
     )
 
 
