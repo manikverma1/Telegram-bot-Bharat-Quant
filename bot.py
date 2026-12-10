@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 
 from supabase import create_client, Client
 from telegram import BotCommand, Update, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.ext import Application, CommandHandler, ContextTypes
+from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 IST = ZoneInfo("Asia/Kolkata")
@@ -101,7 +101,8 @@ BOT_COMMANDS = [
     BotCommand("login", "🔐 1-Tap Upstox login & refresh daily token"),
     BotCommand("scan", "🔍 Run live NIFTY, SENSEX, BANKNIFTY & F&O scan"),
     BotCommand("positions", "📊 View active open trades & trailed SL"),
-    BotCommand("pnl", "💰 View today's realized P&L & win rate"),
+    BotCommand("pnl", "🤖 View Telegram Bot realized P&L & win rate"),
+    BotCommand("app_pnl", "🖥️ View Bharat Quant App realized P&L & trades"),
     BotCommand("brain", "🧠 Check synced AI rules & validated symbols"),
     BotCommand("pause", "⏸️ Pause automated 5m market scanner"),
     BotCommand("resume", "▶️ Resume automated 5m market scanner"),
@@ -1111,7 +1112,7 @@ async def monitor_open_trades_and_notify(bot, chat_id: int, now_ist: datetime | 
             _safe_update_trade_row(
                 "bq_trades",
                 tr["bq_id"],
-                {"status": "STOP_LOSS"},
+                {"status": "STOP_LOSS", "pnl": pnl},
                 {"exit_price": exit_px, "closed_at": closed_ts},
             )
             state["closed"] = True
@@ -1181,7 +1182,7 @@ async def monitor_open_trades_and_notify(bot, chat_id: int, now_ist: datetime | 
             _safe_update_trade_row(
                 "bq_trades",
                 tr["bq_id"],
-                {"status": "TARGET_3"},
+                {"status": "TARGET_3", "pnl": pnl},
                 {"exit_price": t3_px, "closed_at": closed_ts},
             )
             state["closed"] = True
@@ -1207,7 +1208,7 @@ async def monitor_open_trades_and_notify(bot, chat_id: int, now_ist: datetime | 
             _safe_update_trade_row(
                 "bq_trades",
                 tr["bq_id"],
-                {"status": "BREAKEVEN_EXIT"},
+                {"status": "BREAKEVEN_EXIT", "pnl": 0.0},
                 {"exit_price": entry, "closed_at": closed_ts},
             )
             state["closed"] = True
@@ -1461,9 +1462,10 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "1️⃣ `/login` — 🔐 1-Tap Upstox login & refresh daily token\n"
         "2️⃣ `/scan` — 🔍 Run live NIFTY, SENSEX, BANKNIFTY & F&O scan\n"
         "3️⃣ `/positions` — 📊 View active open trades & trailed SL\n"
-        "4️⃣ `/pnl` — 💰 View today's realized P&L & win rate\n"
-        "5️⃣ `/brain` — 🧠 Check synced AI rules & validated symbols\n"
-        "6️⃣ `/pause` / `/resume` — ⏸️▶️ Toggle automated 5m market scanner",
+        "4️⃣ `/pnl` — 🤖 View Telegram Bot realized P&L & win rate\n"
+        "5️⃣ `/app_pnl` — 🖥️ View Bharat Quant App P&L & trades\n"
+        "6️⃣ `/brain` — 🧠 Check synced AI rules & validated symbols\n"
+        "7️⃣ `/pause` / `/resume` — ⏸️▶️ Toggle automated 5m market scanner",
         parse_mode="Markdown",
         reply_markup=build_login_keyboard() if UPSTOX_API_KEY else None,
     )
@@ -1493,11 +1495,100 @@ async def cmd_scan(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await run_market_scan(context.bot, update.effective_chat.id, manual=True)
 
 
+def _bq_created_date_ist(row: dict) -> str:
+    raw_ts = str(row.get("created_at") or "").strip()
+    if not raw_ts:
+        return ""
+    try:
+        iso_s = raw_ts.replace(" ", "T").replace("Z", "+00:00")
+        dt = datetime.fromisoformat(iso_s)
+        if dt.tzinfo is None:
+            return raw_ts[:10]
+        return dt.astimezone(IST).strftime("%Y-%m-%d")
+    except Exception:
+        return raw_ts[:10]
+
+
+def reconcile_bq_and_eod_trades(now_ist: datetime | None = None, squareoff_eod: bool = False):
+    """Syncs bq_trades with already-closed morning_trades, expires stale past OPEN rows, and squares off after 15:30 IST."""
+    if not supabase:
+        return
+    now_ist = now_ist or datetime.now(IST)
+    today_str = now_ist.strftime("%Y-%m-%d")
+    try:
+        mt_all = (supabase.table("morning_trades").select("*").eq("trade_date", today_str).execute().data) or []
+        bq_open = (supabase.table("bq_trades").select("*").eq("status", "OPEN").execute().data) or []
+    except Exception as e:
+        logging.warning(f"reconcile_bq_and_eod_trades fetch warning: {e}")
+        return
+
+    # 1. Sync any OPEN bq_trades that already closed in morning_trades, and close stale previous-day OPEN rows
+    for bq in bq_open:
+        bq_id = bq.get("id")
+        bq_date = _bq_created_date_ist(bq)
+        bq_sym = str(bq.get("symbol") or "").upper().strip()
+        bq_base = bq_sym.split()[0] if bq_sym else ""
+        bq_ep = float(bq.get("entry_price") or 0.0)
+        if bq_date and bq_date < today_str:
+            _safe_update_trade_row(
+                "bq_trades",
+                bq_id,
+                {"status": "EXPIRED_EOD", "pnl": 0.0},
+                {"exit_price": bq_ep, "closed_at": f"{bq_date}T15:30:00+05:30"},
+            )
+            continue
+        for mt in mt_all:
+            if str(mt.get("status") or "").upper() == "OPEN":
+                continue
+            mt_base = str(mt.get("symbol") or "").upper().strip()
+            mt_ep = float(mt.get("entry_price") or 0.0)
+            if mt_base == bq_base and abs(mt_ep - bq_ep) < 0.05:
+                _safe_update_trade_row(
+                    "bq_trades",
+                    bq_id,
+                    {"status": str(mt.get("status")).upper(), "pnl": float(mt.get("pnl") or 0.0)},
+                    {"exit_price": mt.get("exit_price"), "closed_at": mt.get("closed_at") or now_ist.isoformat()},
+                )
+                break
+
+    # 2. If past 15:30 IST on a weekday and squareoff_eod=True, settle remaining OPEN today trades at close LTP
+    if squareoff_eod and now_ist.weekday() < 5 and (now_ist.hour * 60 + now_ist.minute) >= 930:
+        cfg = get_config()
+        token = resolve_active_token(cfg)
+        open_trades = _collect_open_trades_for_monitor(today_str)
+        eod_ts = f"{today_str}T15:30:00+05:30"
+        for tr in open_trades:
+            entry = float(tr["entry_price"] or 0.0)
+            qty = int(tr["quantity"] or 1)
+            is_buy = (tr["side"] != "SELL")
+            exit_px = entry
+            if token and tr.get("instrument_key"):
+                q = fetch_live_quote_and_1m_hl(tr["instrument_key"], token)
+                if q and float(q.get("ltp") or 0.0) > 0:
+                    exit_px = round(float(q["ltp"]), 2)
+            pnl = round(((exit_px - entry) if is_buy else (entry - exit_px)) * qty, 2)
+            outcome_val = "WIN" if pnl > 0 else ("LOSS" if pnl < 0 else "BREAKEVEN")
+            _safe_update_trade_row(
+                "morning_trades",
+                tr["mt_id"],
+                {"status": "EOD_SQUAREOFF", "outcome": outcome_val, "pnl": pnl},
+                {"exit_price": exit_px, "closed_at": eod_ts},
+            )
+            _safe_update_trade_row(
+                "bq_trades",
+                tr["bq_id"],
+                {"status": "EOD_SQUAREOFF", "pnl": pnl},
+                {"exit_price": exit_px, "closed_at": eod_ts},
+            )
+
+
 async def cmd_positions(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not supabase:
         await update.message.reply_text("⚠️ Supabase configured nahi hai.")
         return
-    today_str = datetime.now(IST).strftime("%Y-%m-%d")
+    now_ist = datetime.now(IST)
+    reconcile_bq_and_eod_trades(now_ist=now_ist, squareoff_eod=False)
+    today_str = now_ist.strftime("%Y-%m-%d")
     open_trades = _collect_open_trades_for_monitor(today_str)
     if not open_trades:
         await update.message.reply_text("📭 Abhi koi *OPEN* position nahi hai.", parse_mode="Markdown")
@@ -1517,46 +1608,205 @@ async def cmd_positions(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
 
 
+def _calc_pnl_stats(rows: list[dict]) -> dict:
+    void_statuses = {"TEST_VOID", "DUPLICATE_VOID", "INVALID_GLITCH"}
+    valid = [r for r in rows if str(r.get("status") or "").upper() not in void_statuses and str(r.get("outcome") or "").upper() not in void_statuses]
+    open_cnt = sum(1 for r in valid if str(r.get("status") or "").upper() in ("OPEN", "PENDING"))
+    closed = [r for r in valid if str(r.get("status") or "").upper() not in ("OPEN", "PENDING")]
+    wins = 0
+    losses = 0
+    breakevens = 0
+    for r in closed:
+        p = float(r.get("pnl") or 0.0)
+        st = str(r.get("status") or "").upper()
+        if p > 0 or st == "TARGET_3":
+            wins += 1
+        elif p < 0:
+            losses += 1
+        else:
+            breakevens += 1
+    realized = round(sum(float(r.get("pnl") or 0.0) for r in closed), 2)
+    win_rate = round((wins / len(closed)) * 100.0, 1) if closed else 0.0
+    return {
+        "closed_cnt": len(closed),
+        "open_cnt": open_cnt,
+        "wins": wins,
+        "losses": losses,
+        "be": breakevens,
+        "pnl": realized,
+        "win_rate": win_rate,
+    }
+
+
+def _fmt_inr_pnl(val: float) -> str:
+    return f"+₹{val:,.2f}" if val >= 0 else f"-₹{abs(val):,.2f}"
+
+
+def _build_pnl_keyboard(active_view: str = "bot"):
+    views = [
+        ("bot", "🤖 Bot P&L"),
+        ("app", "🖥️ App P&L"),
+        ("all", "💰 Combined"),
+    ]
+    buttons = [
+        InlineKeyboardButton(
+            f"• {lbl} •" if key == active_view else lbl,
+            callback_data=f"pnl_view:{key}",
+        )
+        for key, lbl in views
+    ]
+    return InlineKeyboardMarkup([buttons])
+
+
+def _fetch_split_pnl_data(today_str: str) -> dict:
+    mt_rows = []
+    bq_rows_today = []
+    try:
+        res_mt = supabase.table("morning_trades").select("*").eq("trade_date", today_str).execute()
+        mt_rows = res_mt.data or []
+        res_bq = supabase.table("bq_trades").select("*").order("id", desc=True).limit(100).execute()
+        bq_rows_today = [r for r in (res_bq.data or []) if _bq_created_date_ist(r) == today_str]
+    except Exception as e:
+        logging.warning(f"cmd_pnl fetch warning: {e}")
+
+    bq_keys = {
+        (str(r.get("symbol") or "").upper().split()[0], round(float(r.get("entry_price") or 0.0), 2))
+        for r in bq_rows_today
+        if r.get("symbol")
+    }
+    bot_mt_rows = []
+    app_mt_rows = []
+    for r in mt_rows:
+        key = (str(r.get("symbol") or "").upper().strip(), round(float(r.get("entry_price") or 0.0), 2))
+        if key in bq_keys:
+            bot_mt_rows.append(r)
+        else:
+            app_mt_rows.append(r)
+
+    bot_rows = bot_mt_rows if bot_mt_rows else bq_rows_today
+    return {
+        "bot_rows": bot_rows,
+        "app_rows": app_mt_rows,
+        "all_rows": mt_rows if mt_rows else bq_rows_today,
+    }
+
+
+def _render_pnl_view(view: str, today_str: str, split: dict) -> str:
+    void_statuses = {"TEST_VOID", "DUPLICATE_VOID", "INVALID_GLITCH"}
+    bot_rows = split["bot_rows"]
+    app_rows = split["app_rows"]
+    all_rows = split["all_rows"]
+
+    def _trade_lines(rows: list[dict]) -> list[str]:
+        out = []
+        for r in rows:
+            st = str(r.get("status") or "OPEN").upper()
+            if st in void_statuses:
+                continue
+            label = str(r.get("action") or r.get("symbol") or "TRADE").strip()
+            p = float(r.get("pnl") or 0.0)
+            icon = "🟢" if p > 0 else ("🔴" if p < 0 else ("⏳" if st in ("OPEN", "PENDING") else "⚖️"))
+            pnl_part = "OPEN" if st in ("OPEN", "PENDING") else f"{_fmt_inr_pnl(p)} (`{st}`)"
+            out.append(f"  {icon} `{label}`: {pnl_part}")
+        return out
+
+    if view == "app":
+        st = _calc_pnl_stats(app_rows)
+        all_st = _calc_pnl_stats(all_rows)
+        lines = [
+            f"🖥️ *BHARAT QUANT APP P&L ({today_str})*",
+            f"• {'🟢📈' if st['pnl'] >= 0 else '🔴📉'} *App Net P&L:* *{_fmt_inr_pnl(st['pnl'])}*",
+            f"• 🎯 *Win Rate:* *{st['win_rate']}%* ({st['wins']}W / {st['losses']}L / {st['be']} BE)",
+            f"• ✅ *Closed:* `{st['closed_cnt']}` | 📊 *Open:* `{st['open_cnt']}`",
+        ]
+        t_lines = _trade_lines(app_rows)
+        if t_lines:
+            lines.append("\n*App Trades:*")
+            lines.extend(t_lines[:15])
+        else:
+            lines.append("\n📭 Aaj Bharat Quant App se koi trade log nahi hua.")
+        lines.append(f"\n💰 *Combined (Bot + App):* *{_fmt_inr_pnl(all_st['pnl'])}*")
+        return "\n".join(lines)
+
+    if view == "all":
+        bot_st = _calc_pnl_stats(bot_rows)
+        app_st = _calc_pnl_stats(app_rows)
+        all_st = _calc_pnl_stats(all_rows)
+        return "\n".join([
+            f"💰 *COMBINED PORTFOLIO P&L ({today_str})*",
+            f"• {'🟢📈' if all_st['pnl'] >= 0 else '🔴📉'} *Total Net P&L:* *{_fmt_inr_pnl(all_st['pnl'])}*",
+            f"• 🎯 *Overall Win Rate:* *{all_st['win_rate']}%* ({all_st['wins']}W / {all_st['losses']}L / {all_st['be']} BE)",
+            f"• ✅ *Closed:* `{all_st['closed_cnt']}` | 📊 *Open:* `{all_st['open_cnt']}`",
+            "",
+            f"• 🤖 *Telegram Bot:* *{_fmt_inr_pnl(bot_st['pnl'])}* ({bot_st['wins']}W/{bot_st['losses']}L/{bot_st['be']}BE)",
+            f"• 🖥️ *Bharat Quant App:* *{_fmt_inr_pnl(app_st['pnl'])}* ({app_st['wins']}W/{app_st['losses']}L/{app_st['be']}BE)",
+        ])
+
+    # Default: "bot" — strictly Telegram Bot's own trades
+    st = _calc_pnl_stats(bot_rows)
+    lines = [
+        f"🤖 *TELEGRAM BOT P&L ({today_str})*",
+        f"• {'🟢📈' if st['pnl'] >= 0 else '🔴📉'} *Bot Net P&L:* *{_fmt_inr_pnl(st['pnl'])}*",
+        f"• 🎯 *Win Rate:* *{st['win_rate']}%* ({st['wins']}W / {st['losses']}L / {st['be']} BE)",
+        f"• ✅ *Closed:* `{st['closed_cnt']}` | 📊 *Open:* `{st['open_cnt']}`",
+    ]
+    t_lines = _trade_lines(bot_rows)
+    if t_lines:
+        lines.append("\n*Bot Trades:*")
+        lines.extend(t_lines[:15])
+    else:
+        lines.append("\n📭 Aaj Telegram Bot ne koi trade generate nahi kiya.")
+    return "\n".join(lines)
+
+
 async def cmd_pnl(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not supabase:
         await update.message.reply_text("⚠️ Supabase configured nahi hai.")
         return
-    today_str = datetime.now(IST).strftime("%Y-%m-%d")
-    rows = []
-    try:
-        res = supabase.table("morning_trades").select("*").eq("trade_date", today_str).execute()
-        rows = res.data or []
-    except Exception as e:
-        logging.warning(f"cmd_pnl fetch warning: {e}")
-
-    closed = [r for r in rows if str(r.get("status") or "").upper() != "OPEN"]
-    open_cnt = sum(1 for r in rows if str(r.get("status") or "").upper() == "OPEN")
-    wins = sum(
-        1
-        for r in closed
-        if float(r.get("pnl") or 0.0) > 0
-        or str(r.get("outcome") or "").upper() == "WIN"
-        or str(r.get("status") or "").upper() == "TARGET_3"
-    )
-    losses = sum(
-        1
-        for r in closed
-        if float(r.get("pnl") or 0.0) < 0
-        or str(r.get("outcome") or "").upper() == "LOSS"
-        or str(r.get("status") or "").upper() == "STOP_LOSS"
-    )
-    breakevens = max(0, len(closed) - wins - losses)
-    realized_pnl = round(sum(float(r.get("pnl") or 0.0) for r in closed), 2)
-    win_rate = round((wins / len(closed)) * 100.0, 1) if closed else 0.0
-    pnl_emoji = "🟢📈" if realized_pnl > 0 else ("🔴📉" if realized_pnl < 0 else "⚖️")
-    pnl_str = f"+₹{realized_pnl:,.2f}" if realized_pnl >= 0 else f"-₹{abs(realized_pnl):,.2f}"
-
+    now_ist = datetime.now(IST)
+    reconcile_bq_and_eod_trades(now_ist=now_ist, squareoff_eod=False)
+    today_str = now_ist.strftime("%Y-%m-%d")
+    split = _fetch_split_pnl_data(today_str)
     await update.message.reply_text(
-        f"💰 *TODAY'S REALIZED P&L ({today_str})*\n"
-        f"• {pnl_emoji} *Net Realized P&L:* *{pnl_str}*\n"
-        f"• 🎯 *Win Rate:* *{win_rate}%* ({wins}W / {losses}L / {breakevens} BE)\n"
-        f"• ✅ *Closed Trades:* `{len(closed)}` | 📊 *Open Trades:* `{open_cnt}`",
+        _render_pnl_view("bot", today_str, split),
         parse_mode="Markdown",
+        reply_markup=_build_pnl_keyboard("bot"),
+    )
+
+
+async def cmd_app_pnl(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not supabase:
+        await update.message.reply_text("⚠️ Supabase configured nahi hai.")
+        return
+    now_ist = datetime.now(IST)
+    reconcile_bq_and_eod_trades(now_ist=now_ist, squareoff_eod=False)
+    today_str = now_ist.strftime("%Y-%m-%d")
+    split = _fetch_split_pnl_data(today_str)
+    await update.message.reply_text(
+        _render_pnl_view("app", today_str, split),
+        parse_mode="Markdown",
+        reply_markup=_build_pnl_keyboard("app"),
+    )
+
+
+async def cb_pnl_switch(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not query:
+        return
+    await query.answer()
+    if not supabase:
+        await query.edit_message_text("⚠️ Supabase configured nahi hai.")
+        return
+    view = str(query.data or "pnl_view:bot").split(":", 1)[-1]
+    if view not in ("bot", "app", "all"):
+        view = "bot"
+    now_ist = datetime.now(IST)
+    today_str = now_ist.strftime("%Y-%m-%d")
+    split = _fetch_split_pnl_data(today_str)
+    await query.edit_message_text(
+        _render_pnl_view(view, today_str, split),
+        parse_mode="Markdown",
+        reply_markup=_build_pnl_keyboard(view),
     )
 
 
@@ -1585,6 +1835,7 @@ async def cmd_resume(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # --- BACKGROUND SCHEDULER ---
 async def scheduler_loop(app: Application):
     last_reminder_date = None
+    last_eod_date = None
     last_scan_minute = -1
     last_monitor_ts = 0.0
     while True:
@@ -1610,6 +1861,11 @@ async def scheduler_loop(app: Application):
                 if (mono_now - last_monitor_ts) >= 60.0:
                     last_monitor_ts = mono_now
                     await monitor_open_trades_and_notify(app.bot, chat_id, now_ist=now)
+
+            # 3:31 PM IST Daily EOD Square-Off + bq_trades Reconciliation
+            if now.weekday() < 5 and mins >= 931 and last_eod_date != now.date():
+                last_eod_date = now.date()
+                reconcile_bq_and_eod_trades(now_ist=now, squareoff_eod=True)
 
             # Every 5 minutes between 9:20 AM and 3:10 PM IST (when not paused)
             if chat_id and not cfg.get("is_paused") and now.weekday() < 5:
@@ -1640,6 +1896,8 @@ def main():
     app.add_handler(CommandHandler("scan", cmd_scan))
     app.add_handler(CommandHandler("positions", cmd_positions))
     app.add_handler(CommandHandler("pnl", cmd_pnl))
+    app.add_handler(CommandHandler("app_pnl", cmd_app_pnl))
+    app.add_handler(CallbackQueryHandler(cb_pnl_switch, pattern=r"^pnl_view:"))
     app.add_handler(CommandHandler("brain", cmd_brain))
     app.add_handler(CommandHandler("pause", cmd_pause))
     app.add_handler(CommandHandler("resume", cmd_resume))

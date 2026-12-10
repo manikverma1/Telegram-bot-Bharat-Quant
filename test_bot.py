@@ -26,6 +26,7 @@ if "telegram" not in sys.modules:
     tg_ext = types.ModuleType("telegram.ext")
     tg_ext.Application = object
     tg_ext.CommandHandler = lambda *a, **kw: None
+    tg_ext.CallbackQueryHandler = lambda *a, **kw: None
     tg_ext.ContextTypes = types.SimpleNamespace(DEFAULT_TYPE=object)
     sys.modules["telegram"] = tg
     sys.modules["telegram.ext"] = tg_ext
@@ -149,11 +150,12 @@ class TestBharatQuantBot(unittest.TestCase):
         self.assertEqual(mt_row["exchange"], "BSE")
 
     def test_telegram_command_menu_sequence_and_post_init(self):
-        expected_order = ["start", "login", "scan", "positions", "pnl", "brain", "pause", "resume"]
+        expected_order = ["start", "login", "scan", "positions", "pnl", "app_pnl", "brain", "pause", "resume"]
         actual_order = [c.command for c in bot.BOT_COMMANDS]
         self.assertEqual(actual_order, expected_order)
         self.assertEqual(actual_order[2], "scan")
-        self.assertEqual(bot.BOT_COMMANDS[4].description, "💰 View today's realized P&L & win rate")
+        self.assertIn("Telegram Bot", bot.BOT_COMMANDS[4].description)
+        self.assertIn("Bharat Quant App", bot.BOT_COMMANDS[5].description)
 
         fake_app = types.SimpleNamespace(bot=MagicMock())
         fake_app.bot.set_my_commands = AsyncMock()
@@ -378,6 +380,7 @@ class TestBharatQuantBot(unittest.TestCase):
                 "option_type": "CE",
                 "strike_price": 24500.0,
                 "expiry_date": "2026-12-15",
+                "created_at": now_ist.isoformat(),
             },
             {
                 "id": 12,
@@ -390,6 +393,7 @@ class TestBharatQuantBot(unittest.TestCase):
                 "target_2": 825.0,
                 "status": "OPEN",
                 "segment": "EQ",
+                "created_at": now_ist.isoformat(),
             },
         ]
 
@@ -398,7 +402,13 @@ class TestBharatQuantBot(unittest.TestCase):
                 self._rows = rows
                 self._filters = []
                 self._update_payload = None
+                self._limit = None
             def select(self, *_a):
+                return self
+            def order(self, *_a, **_kw):
+                return self
+            def limit(self, n):
+                self._limit = n
                 return self
             def eq(self, col, val):
                 self._filters.append((col, val))
@@ -413,6 +423,8 @@ class TestBharatQuantBot(unittest.TestCase):
                             r.update(self._update_payload)
                     return types.SimpleNamespace(data=[])
                 res = [r for r in self._rows if all(r.get(c) == v for c, v in self._filters)]
+                if self._limit is not None:
+                    res = res[:self._limit]
                 return types.SimpleNamespace(data=res)
 
         fake_sp = MagicMock()
@@ -441,13 +453,36 @@ class TestBharatQuantBot(unittest.TestCase):
             self.assertTrue(any("BREAKEVEN SL HIT" in t for t in sent_texts))
             self.assertTrue(any("STOP-LOSS HIT" in t for t in sent_texts))
 
-            # Verify /pnl output summarizes closed trades cleanly
+            # Verify /pnl shows Telegram Bot's own trades AND /app_pnl shows Bharat Quant App trades separately
+            self.assertEqual(bq_rows[1]["status"], "STOP_LOSS")
+            self.assertEqual(bq_rows[1]["pnl"], -550.0)
+            mt_rows.append({
+                "id": 99,
+                "trade_date": today,
+                "symbol": "MARUTI",
+                "action": "BUY MARUTI (5 SHARES)",
+                "entry_price": 13500.0,
+                "status": "TARGET_1",
+                "outcome": "TARGET_1",
+                "pnl": 900.0,
+            })
             fake_update = MagicMock()
             fake_update.message.reply_text = AsyncMock()
             _run_coro(bot.cmd_pnl(fake_update, MagicMock()))
             pnl_msg = fake_update.message.reply_text.await_args.args[0]
+            self.assertIn("TELEGRAM BOT P&L", pnl_msg)
             self.assertIn("-₹550.00", pnl_msg)
             self.assertIn("0W / 1L / 1 BE", pnl_msg)
+            self.assertNotIn("MARUTI", pnl_msg)
+
+            fake_app_update = MagicMock()
+            fake_app_update.message.reply_text = AsyncMock()
+            _run_coro(bot.cmd_app_pnl(fake_app_update, MagicMock()))
+            app_msg = fake_app_update.message.reply_text.await_args.args[0]
+            self.assertIn("BHARAT QUANT APP P&L", app_msg)
+            self.assertIn("+₹900.00", app_msg)
+            self.assertIn("MARUTI", app_msg)
+            self.assertNotIn("SBIN", app_msg)
         finally:
             bot.supabase = orig_sp
             bot._TRADE_MONITOR_STATE.clear()
